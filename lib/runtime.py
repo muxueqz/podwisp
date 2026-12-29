@@ -1,11 +1,12 @@
-"""podwisp 运行层：OCI runtime 抽象（默认 crun）+ 容器生命周期 + 状态管理。
+"""podwisp runtime layer: OCI runtime abstraction (crun by default) +
+container lifecycle + state management.
 
-布局（run_root，默认 ~/.local/run/podwisp）：
-    bundles/<name>/config.json   OCI runtime 配置
-    bundles/<name>/rootfs        overlayfs merged 挂载点（运行期间）
-    bundles/<name>/upper/        容器可写层
-    bundles/<name>/meta.json     podwisp 元数据（镜像、挂载、网络、labels）
-    containers.json              全局容器表 {name: meta}
+Layout (run_root, default ~/.local/run/podwisp):
+    bundles/<name>/config.json   OCI runtime config
+    bundles/<name>/rootfs        overlayfs merged mount point (while running)
+    bundles/<name>/upper/        container writable layer
+    bundles/<name>/meta.json     podwisp metadata (image, mounts, network, labels)
+    containers.json              global container table {name: meta}
 """
 
 import json
@@ -28,7 +29,7 @@ class RuntimeError_(Exception):
 
 
 class ContainerRuntime:
-    """任意 OCI runtime（crun/runc/youki/krun）的统一封装。"""
+    """Unified wrapper over any OCI runtime (crun/runc/youki/krun)."""
 
     def __init__(self, runtime: str = "crun", run_root: str = None, store: Store = None):
         self.runtime = runtime
@@ -39,7 +40,7 @@ class ContainerRuntime:
         self.containers_file = os.path.join(self.run_root, "containers.json")
         self.overlay_ok = self._probe_overlay()
 
-    # ---------- 元数据 ----------
+    # ---------- Metadata ----------
 
     def _load_containers(self) -> dict:
         if os.path.exists(self.containers_file):
@@ -62,13 +63,16 @@ class ContainerRuntime:
     def list(self):
         return self._load_containers()
 
-    # ---------- bundle 构建 ----------
+    # ---------- Bundle construction ----------
 
     def _unshare_run_cmd(self, bundle: str, crun_args: list) -> list:
-        """rootless：在 user+mount namespace 内挂 overlay 后启动 crun。
+        """Rootless: mount the overlay inside a user+mount namespace, then
+        start crun.
 
-        overlay mount 需要特权，但在 user namespace 内以映射 root 执行即可。
-        挂载发生在 crun 及其子进程继承的 mount namespace 里，随容器进程存活。
+        The overlay mount needs privileges, but running as mapped root inside
+        a user namespace is enough. The mount happens in the mount namespace
+        inherited by crun and its children, living as long as the container
+        process.
         """
         ovl = (f"lowerdir={self.store.image_dir(self._bundle_image(bundle))}/rootfs,"
                f"upperdir={bundle}/upper,workdir={bundle}/work,userxattr")
@@ -82,14 +86,14 @@ class ContainerRuntime:
         return ["unshare", "--user", "--map-root-user", "--mount", "--", "sh", "-c", inner]
 
     def _start_cmd(self, name: str, detach: bool) -> list:
-        """完整启动命令：unshare(user+mount) → overlay → [netns 包装] → crun。"""
+        """Full start command: unshare(user+mount) → overlay → [netns wrap] → crun."""
         bundle = os.path.join(self.bundles, name)
         meta = self.get(name)
         network = meta.get("network", "host") if meta else "host"
         ports = meta.get("ports", []) if meta else []
         crun_args = ["run", "--bundle", bundle, name]
         if detach:
-            # --detach 是 run 的子命令选项，须置于 run 之后
+            # --detach is a subcommand option of run; it must come after "run"
             crun_args.insert(1, "--detach")
         base_cmd = self._crun_cmd(*crun_args)
         wrapped = net.wrap_network_cmd(network, base_cmd, ports)
@@ -103,7 +107,8 @@ class ContainerRuntime:
         return ["sh", "-c", inner]
 
     def _probe_overlay(self) -> bool:
-        """探测当前环境是否支持 user-ns 内 overlay 挂载（upperdir 的 FS 有限制）。"""
+        """Probe whether this environment supports overlay mounting inside a
+        user-ns (the upperdir filesystem has limitations)."""
         import tempfile
         base = os.path.join(self.run_root, ".probe")
         os.makedirs(os.path.join(base, "u"), exist_ok=True)
@@ -116,7 +121,7 @@ class ContainerRuntime:
              f"rc=$?; umount {base}/m 2>/dev/null; exit $rc"],
             capture_output=True,
         )
-        # lowerdir 不存在也报错，所以用 /bin 作为 lower 再试一次
+        # A missing lowerdir also errors, so retry once with /bin as the lower
         if ret.returncode != 0:
             ret = subprocess.run(
                 ["unshare", "--user", "--map-root-user", "--mount", "--", "sh", "-c",
@@ -127,19 +132,19 @@ class ContainerRuntime:
         return ret.returncode == 0
 
     def _bundle_image(self, bundle: str) -> str:
-        """从 bundle 的 meta.json 读镜像 id。"""
+        """Read the image id from the bundle's meta.json."""
         with open(os.path.join(bundle, "meta.json")) as f:
             return json.load(f)["image"]
 
     def _write_config_json(self, bundle: str, image_cfg: dict, args: dict):
-        """合并镜像 config 与 run 参数生成 OCI config.json。"""
+        """Merge the image config with run flags to produce OCI config.json."""
         cfg = image_cfg.get("config", {}) or {}
         env = list(cfg.get("Env") or [])
         env.extend(args.get("env") or [])
         entrypoint = list(cfg.get("Entrypoint") or [])
         cmd = list(cfg.get("Cmd") or [])
         if args.get("command"):
-            # 覆盖命令：全量替换 Cmd；若指定了 entrypoint 语义则保留
+            # Override: replace Cmd entirely; entrypoint semantics are kept
             cmd = args["command"]
 
         mounts = []
@@ -164,7 +169,8 @@ class ContainerRuntime:
             "root": {"path": "rootfs", "readonly": False},
             "hostname": args.get("hostname") or args["name"],
             "mounts": [
-                # rootless（user-ns 内）无法挂载 proc/sysfs，改为 bind 宿主视图
+                # rootless (inside a user-ns) cannot mount proc/sysfs; bind the
+                # host view instead
                 {"destination": "/proc", "type": "bind", "source": "/proc",
                  "options": ["rbind", "nosuid", "noexec"]},
                 {"destination": "/dev", "type": "tmpfs", "source": "tmpfs",
@@ -172,13 +178,15 @@ class ContainerRuntime:
                 *mounts,
             ],
             "linux": {
-                # pid/mount ns 由外层 unshare 提供；user-ns 内嵌套挂 proc 不可行
+                # pid/mount ns come from the outer unshare; nesting a proc
+                # mount inside a user-ns is not feasible
                 "namespaces": [{"type": "uts"}],
             },
         }
-        # host 网络 = 不加 network namespace（继承宿主）；
-        # pasta/none 模式：netns 由 pasta/unshare 包装在启动时创建，
-        # 仅当存在 netns keeper（ns 路径）时才在 config 中声明加入
+        # host network = no network namespace (inherit from the host);
+        # pasta/none mode: the netns is created at startup by the pasta/unshare
+        # wrapper and only declared in the config when a netns keeper
+        # (ns path) exists
         if args.get("network") != "host":
             ns = args.get("ns") or {}
             if ns.get("netns"):
@@ -190,10 +198,10 @@ class ContainerRuntime:
         with open(os.path.join(bundle, "config.json"), "w") as f:
             json.dump(spec, f, indent=2)
 
-    # ---------- 生命周期 ----------
+    # ---------- Lifecycle ----------
 
     def create(self, name: str, image_id: str, image_cfg: dict, args: dict) -> str:
-        """创建容器（不启动）。返回容器名。"""
+        """Create a container (without starting it). Returns the container name."""
         ctrs = self._load_containers()
         if name in ctrs:
             raise RuntimeError_(f"container {name} already exists")
@@ -202,13 +210,14 @@ class ContainerRuntime:
         os.makedirs(os.path.join(bundle, "work"), exist_ok=True)
 
         if self.overlay_ok and args.get("network", "host") == "host":
-            # host 网络：overlay 挂载在启动时的 unshare user+mount ns 内完成
+            # host network: the overlay is mounted at startup inside the
+            # unshare user+mount ns
             merged = os.path.join(bundle, "rootfs")
             os.makedirs(merged, exist_ok=True)
             args["ns"] = None
         elif self.overlay_ok:
-            # 非 host 网络：netns keeper 持有 user+mount+net ns 并挂好 overlay，
-            # 容器通过 config.json 的 ns path 加入
+            # non-host network: a netns keeper holds user+mount+net ns with the
+            # overlay mounted; the container joins via config.json ns paths
             merged = os.path.join(bundle, "rootfs")
             os.makedirs(merged, exist_ok=True)
             keeper = net.start_keeper(
@@ -219,7 +228,8 @@ class ContainerRuntime:
                  "merged": merged})
             args["ns"] = keeper
         else:
-            # 环境不支持 overlay（upperdir FS 限制）时回退为复制 rootfs
+            # Overlay unsupported in this environment (upperdir FS limits):
+            # fall back to copying the rootfs
             rootfs_src = self.store.image_dir(image_id) + "/rootfs"
             shutil.copytree(rootfs_src, os.path.join(bundle, "rootfs"),
                             symlinks=True, dirs_exist_ok=True)
@@ -247,7 +257,7 @@ class ContainerRuntime:
         return name
 
     def _crun_cmd(self, *cmd_args) -> list:
-        """crun 全局参数：状态目录指向用户可写路径（rootless）。"""
+        """crun global flags: state dir points to a user-writable path (rootless)."""
         return [self.runtime, "--root", os.path.join(self.run_root, "crun-root"), *cmd_args]
 
     def _crun(self, *cmd_args, check=True):
@@ -258,7 +268,8 @@ class ContainerRuntime:
         return ret
 
     def start(self, name: str):
-        """启动容器。非 host 网络先附加 pasta，再普通 crun run（ns 由 config 声明）。"""
+        """Start the container. Non-host networks attach pasta first, then a
+        plain crun run (ns declared via config)."""
         ctrs = self._load_containers()
         meta = ctrs.get(name)
         if not meta:
@@ -266,18 +277,19 @@ class ContainerRuntime:
         bundle = os.path.join(self.bundles, name)
         if meta["status"] == "created" and meta.get("detach"):
             if meta.get("keeper") and meta["network"] != "host":
-                # 非 host 网络：keeper 已挂好 overlay 并持有 netns，附加 pasta
+                # non-host network: the keeper has the overlay mounted and owns
+                # the netns; attach pasta
                 net.pasta_attach(meta["keeper"]["netns"], meta["keeper"]["userns"],
                                  meta.get("ports", []),
                                  log_path=os.path.join(self.run_root, "netns", name, "pasta.log"))
                 cmd = self._crun_cmd("run", "--detach", "--bundle", bundle, name)
-                # detached 子进程会存活，stdout/stderr 必须脱离管道（否则挂起）
                 ret = subprocess.run(cmd, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL)
+                                     stderr=subprocess.PIPE, text=True)
                 if ret.returncode != 0:
                     raise RuntimeError_(f"start {name}: {ret.stderr.strip()}")
             else:
-                # host 网络：pasta 需随容器进程存活，crun 前台 + Popen 后台化
+                # host network: pasta must live as long as the container, so
+                # crun stays in the foreground and Popen backgrounds the chain
                 cmd = self._start_cmd(name, detach=False)
                 err_log = open(os.path.join(self.run_root, f"start-{name}.log"), "w")
                 proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
@@ -289,9 +301,10 @@ class ContainerRuntime:
                     raise RuntimeError_(f"start {name}: exited rc={proc.returncode}, "
                                         f"see start-{name}.log")
                 err_log.close()
-                # 注意：不在 config 中补写容器的 mount ns——宿主侧对其无
-                # CAP_SYS_ADMIN，crun exec 的 setns 会失败；exec 改为在
-                # exec() 中重建相同的 unshare+overlay 挂载视图
+                # Note: the container's mount ns is deliberately NOT patched
+                # into the config — the host side has no CAP_SYS_ADMIN over it
+                # and crun exec's setns would fail; exec() rebuilds the same
+                # unshare+overlay mount view instead
         else:
             self._crun("start", "--bundle", bundle, name)
         meta["status"] = "running"
@@ -299,7 +312,8 @@ class ContainerRuntime:
         self._save_containers(ctrs)
 
     def foreground_cmd(self, name: str) -> list:
-        """前台运行：返回启动命令（host 走 unshare 包装；非 host 走普通 crun）。"""
+        """Foreground run: returns the start command (host uses the unshare
+        wrapper; non-host uses a plain crun)."""
         meta = self.get(name)
         if meta and meta.get("keeper") and meta["network"] != "host":
             bundle = os.path.join(self.bundles, name)
@@ -320,7 +334,8 @@ class ContainerRuntime:
     def delete(self, name: str):
         self._crun("delete", name, check=False)
         bundle = os.path.join(self.bundles, name)
-        # 非 host 网络：先杀 netns keeper（netns 删除后 pasta 自动退出）
+        # non-host network: kill the netns keeper first (deleting the netns
+        # makes pasta exit on its own)
         if os.path.isdir(bundle):
             try:
                 with open(os.path.join(bundle, "meta.json")) as f:
@@ -337,17 +352,19 @@ class ContainerRuntime:
         self._save_containers(ctrs)
 
     def exec(self, name: str, command: list, env=None, workdir=None) -> int:
-        """exec：重建容器挂载视图（unshare 内 overlay + binds）后 chroot 执行。
+        """exec: rebuild the container's mount view (overlay + binds inside an
+        unshare) and run the command via chroot.
 
-        不用 crun exec：容器 init 运行在 user-ns 内的 mount ns 中，宿主侧的
-        crun exec setns 会 Permission denied。chroot 方案无此限制。
+        crun exec is not used: the container init lives in a mount ns inside a
+        user-ns, and a host-side crun exec setns gets Permission denied. The
+        chroot approach has no such limitation.
         """
         meta = self.get(name) or {}
         bundle = os.path.join(self.bundles, name)
         rootfs = os.path.join(bundle, "rootfs")
         workdir = workdir or meta.get("cwd") or "/"
 
-        # 环境：镜像 Env + exec env（覆盖）
+        # Env: image Env + exec env (the latter wins)
         env_map = {}
         if meta.get("image"):
             img_env = (self.store.image_config(meta["image"])
@@ -367,7 +384,8 @@ class ContainerRuntime:
             ovl = (f"lowerdir={img_dir}/rootfs,upperdir={bundle}/upper,"
                    f"workdir={bundle}/work,userxattr")
             lines.append(f"mount -t overlay overlay -o {ovl} {rootfs}")
-        # 重放 bind mounts：挂到 rootfs 内的目标路径（chroot 后可见）
+        # Replay bind mounts: mounted at the destination inside the rootfs
+        # (visible after chroot)
         for m in meta.get("mounts", []):
             dst = rootfs + m["destination"]
             lines.append(f"mkdir -p {shlex_quote(dst)} 2>/dev/null")
@@ -375,8 +393,8 @@ class ContainerRuntime:
             lines.append(f"mount --bind -o bind{opt} {shlex_quote(m['source'])} "
                          f"{shlex_quote(dst)} 2>/dev/null")
 
-        # chroot 由 python3 执行（宿主可能无 chroot 二进制）：
-        # os.chroot -> chdir -> 解析容器内绝对路径 -> execve
+        # chroot is executed by python3 (the host may lack a chroot binary):
+        # os.chroot -> chdir -> resolve absolute path inside the container -> execve
         py = ("import os,sys,json;"
               "root=sys.argv[1];wd=sys.argv[2];envm=json.loads(sys.argv[3]);"
               "cmd=sys.argv[4:];"
@@ -392,7 +410,7 @@ class ContainerRuntime:
              f"{shlex_join(command)}")
         cmd = ["unshare", "--user", "--map-root-user", "--mount",
                "--", "sh", "-c", inner]
-        # 远程（serve）执行时需捕获输出回传客户端
+        # Serving (remote) execution needs the child output relayed to the client
         if getattr(self, "capture_output", False):
             ret = subprocess.run(cmd, capture_output=True, text=True)
             if ret.stdout:

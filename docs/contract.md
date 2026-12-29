@@ -1,40 +1,44 @@
-# podman-compose 接口契约（shim 必须实现的最小集合）
+# podman-compose interface contract (minimal set the shim must implement)
 
-来源：containers/podman-compose v1.6.0 源码分析（5913 行）。
+Source: analysis of containers/podman-compose v1.6.0 (5913 lines).
 
-## 调用方式
+## Invocation
 
-- `--podman-path <path>` 可指向 podwisp（可执行文件即可，会被 realpath）
-- 启动时先调 `<shim> --version`，输出被解析出版本号（< 4.6.0 走旧逻辑；返回
-  `podwisp version 0.1.0` 即可视为新版本）
-- 所有调用形如 `<shim> [全局参数] <子命令> [参数]`，同步子进程，退出码敏感
+- `--podman-path <path>` may point to podwisp (any executable works; it is
+  resolved with realpath).
+- At startup podman-compose calls `<shim> --version` and parses the version
+  from stdout (< 4.6.0 takes the legacy path; returning
+  `podwisp version 0.1.0` is treated as the new path).
+- Every call has the shape `<shim> [global args] <subcommand> [args]`, run as
+  a synchronous subprocess; exit codes are significant.
 
-## 子命令与关键期望
+## Subcommands and expected behavior
 
-| 子命令 | 关键参数/期望 |
+| Subcommand | Key arguments / expectations |
 |---|---|
-| `--version` | stdout 含版本号 |
-| `pull <img>` | 退出码 0 即成功 |
-| `build <args>` | 透传 build args（第一版可回 buildah 后端） |
-| `create <args>` | 创建不启动；退出码 0；需支持 `-d` 语义参数（--name 等） |
-| `start <names...>` | 启动已创建容器 |
-| `stop <names...>` | 停止 |
-| `rm <names...>` | 删除 |
-| `kill <names...>` | 发信号 |
-| `wait <args>` | `wait --condition=stopped <name>` 阻塞至停止 |
-| `ps` | 列表 |
-| `inspect` | ① `inspect --format={{.State.Status}} <names>` → �行一个状态
-  （running/exited/created…，按容器名顺序）；② `inspect -t image -f {{.Id}} <img>`
-  → 图片 ID；③ `inspect <name>` → 完整 JSON 数组 |
-| `exec <ctr> <cmd>` | 在容器内执行，透传退出码 |
-| `logs <ctr>` | 日志（可先空实现/透传文件） |
-| `pod exists <name>` / `pod create ...` | 退出码判存在；create 接受后忽略 |
-| `network exists <name>` / `network create ...` | 同上 |
-| `volume inspect <name>` / `volume create ...` | inspect 失败视为不存在 |
-| `images` | 镜像列表 |
-| `cp` / `push` / `secret` | 低频，第一版可返回明确错误 |
+| `--version` | stdout contains a version string |
+| `pull <img>` | exit code 0 on success |
+| `build <args>` | pass-through build args (first version may defer to the buildah backend) |
+| `create <args>` | create without starting; exit code 0; supports `-d` semantics (--name etc.) |
+| `start <names...>` | start created containers |
+| `stop <names...>` | stop containers |
+| `rm <names...>` | remove containers |
+| `kill <names...>` | send a signal |
+| `wait <args>` | `wait --condition=stopped <name>` blocks until stopped |
+| `ps` | list containers |
+| `inspect` | 1) `inspect --format={{.State.Status}} <names>` → one status per name
+  (running/exited/created…, in order); 2) `inspect -t image -f {{.Id}} <img>`
+  → image ID; 3) `inspect <name>` → full JSON array |
+| `exec <ctr> <cmd>` | run inside the container, pass through the exit code |
+| `logs <ctr>` | logs (may be a stub/pass-through file initially) |
+| `pod exists <name>` / `pod create ...` | exit code signals existence; create is accepted |
+| `network exists <name>` / `network create ...` | same |
+| `volume inspect <name>` / `volume create ...` | inspect failure means "not present" |
+| `images` | image list |
+| `cp` / `push` / `secret` | low frequency; may return a clear error in v1 |
 
-## pod 模型
+## Pod model
 
-podman-compose 默认为项目建 pod（`pod create` + `--pod=` 参数）。shim 策略：
-`pod create/exists` 接受并忽略，容器真实以扁平方式管理（host 网络下无差异）。
+podman-compose creates a project pod by default (`pod create` + `--pod=`
+flags). Shim strategy: accept and ignore `pod create/exists`; containers are
+managed flat (no difference under host networking).

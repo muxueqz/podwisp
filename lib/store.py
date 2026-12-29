@@ -1,10 +1,10 @@
-"""podwisp 存储层：OCI 镜像拉取与内容寻址存储。
+"""podwisp storage layer: OCI image pull and content-addressed storage.
 
-目录布局（store_root，默认 ~/.local/share/podwisp）：
-    blobs/sha256/<hex>          压缩 blob（manifest/config/layer 原样保存）
-    images/<image_id>/rootfs    解包后的只读 rootfs（同镜像多容器共享，零重复）
+Directory layout (store_root, default ~/.local/share/podwisp):
+    blobs/sha256/<hex>          compressed blobs (manifest/config/layer as-is)
+    images/<image_id>/rootfs    unpacked read-only rootfs (shared per image)
     images/<image_id>/config.json  OCI image config
-    refs/<repo>:<tag>           文本文件，内容为 image_id
+    refs/<repo>:<tag>           text file containing the image_id
 """
 
 import gzip
@@ -16,7 +16,7 @@ import sys
 import urllib.error
 import urllib.request
 
-# Python 3.14+ 标准库带 zstd；老版本回退到可选包
+# Python 3.14+ stdlib ships zstd; older versions fall back to the optional package
 try:
     from compression import zstd as _zstd  # noqa: N811
 except ImportError:
@@ -66,11 +66,11 @@ def get_proxy() -> str:
         except (OSError, ValueError):
             pass
     return os.environ.get("PODWISP_PROXY") or os.environ.get("https_proxy") \
-        or "http://127.0.0.1:31081"  # 默认代理（127.1:31081）
+        or "http://127.0.0.1:31081"  # default proxy (127.1:31081)
 
 
 class Reference:
-    """解析镜像引用 -> (repo, tag_or_digest)"""
+    """Parse an image reference -> (repo, tag_or_digest)"""
 
     def __init__(self, ref: str):
         self.original = ref
@@ -81,10 +81,10 @@ class Reference:
             repo, digest = ref.split("@", 1)
         elif ":" in ref and "/" not in ref.rsplit(":", 1)[1]:
             repo, tag = ref.rsplit(":", 1)
-        # registry 归一化
+        # registry normalization
         first = repo.split("/")[0]
         if "/" not in repo or ("." not in first and ":" not in first):
-            # docker.io 简写
+            # docker.io shorthand
             if "/" not in repo:
                 repo = f"library/{repo}"
             self.registry = "index.docker.io"
@@ -99,11 +99,11 @@ class Reference:
 
     @property
     def repo_api(self):
-        # registry v2 API 路径里的仓库名不含 docker.io/ 前缀
+        # the registry v2 API path does not carry the docker.io/ prefix
         return self.repo[len("docker.io/"):] if self.repo.startswith("docker.io/") else self.repo
 
     def auth_scope(self):
-        # registry-1.docker.io 是 docker.io 的规范 API 主机
+        # registry-1.docker.io is the canonical API host for docker.io
         host = "registry-1.docker.io" if self.registry == "index.docker.io" else self.registry
         return f"https://{host}", f"repository:{self.repo_api}"
 
@@ -121,7 +121,7 @@ class Store:
         for d in (self.blobs, self.images, self.refs):
             os.makedirs(d, exist_ok=True)
 
-    # ---------- blob 基础 ----------
+    # ---------- Blob helpers ----------
 
     def blob_path(self, digest: str) -> str:
         _, hex_ = digest.split(":", 1)
@@ -137,15 +137,15 @@ class Store:
             os.replace(tmp, path)
         return digest
 
-    # ---------- registry 拉取 ----------
+    # ---------- Registry pull ----------
 
     def _candidate_hosts(self, ref: Reference):
-        """直连 registry（docker.io 用 registry.docker.io，经代理）。"""
+        """Direct registry connection (docker.io goes to registry.docker.io, via proxy)."""
         base, _ = ref.auth_scope()
         return [base]
 
     def _auth_token(self, base: str, ref: Reference, headers: dict):
-        """处理 401 WWW-Authenticate 流程，成功则给 headers 加上 Authorization。"""
+        """Handle the 401 WWW-Authenticate flow; sets Authorization on success."""
         try:
             _http(f"{base}/v2/{ref.repo_api}/manifests/latest", headers)
             return True
@@ -153,7 +153,7 @@ class Store:
             if e.code != 401:
                 return False
             www = e.headers.get("WWW-Authenticate", "")
-            # 例：Bearer realm="https://auth.docker.io/token",service="registry.docker.io",...
+            # Example: Bearer realm="https://auth.docker.io/token",service="registry.docker.io",...
             import re
             m_realm = re.search(r'realm="([^"]+)"', www)
             m_service = re.search(r'service="([^"]+)"', www)
@@ -173,7 +173,7 @@ class Store:
         import time
         last_err = None
         for base in self._candidate_hosts(ref):
-            for attempt in range(3):  # 网络抖动重试
+            for attempt in range(3):  # retry on network flakiness
                 headers = {"Accept": ACCEPT}
                 try:
                     self._auth_token(base, ref, headers)
@@ -188,7 +188,8 @@ class Store:
         raise RegistryError(f"pull manifest {ref.original}: all hosts failed ({last_err})")
 
     def _fetch_blob(self, ref: Reference, digest: str, headers):
-        """下载 blob 并校验 sha256；代理抖动可能导致传输损坏，重试 3 次。"""
+        """Download a blob and verify its sha256; proxy flakiness can corrupt
+        transfers, so retry 3 times."""
         import time
         h = dict(headers)
         h["Accept"] = ACCEPT
@@ -210,9 +211,10 @@ class Store:
         raise RegistryError(f"fetch blob {digest}: all hosts failed ({last_err})")
 
     def pull(self, ref_str: str) -> str:
-        """拉取镜像，返回 image_id（config digest）。已存在则跳过下载。"""
+        """Pull an image and return its image_id (config digest).
+        Skips the download when already present."""
         ref = Reference(ref_str)
-        # 已有 ref 记录且镜像存在则复用
+        # Reuse an existing ref record when the image is present
         ref_file = os.path.join(self.refs, ref.original.replace("/", "_"))
         if ref.digest is None and os.path.exists(ref_file):
             with open(ref_file) as f:
@@ -226,7 +228,8 @@ class Store:
         manifest = json.loads(manifest_data)
         mtype = manifest.get("mediaType", ctype)
         if "index" in mtype or "manifest.list" in mtype:
-            # 多架构索引：取第一个 manifest（后续可加平台选择）
+            # Multi-arch index: take the first manifest (platform selection
+            # can be added later)
             if not manifest.get("manifests"):
                 raise RegistryError(f"empty index for {ref.original}")
             m0 = manifest["manifests"][0]
@@ -262,7 +265,7 @@ class Store:
             f.write(img_id)
         return img_id
 
-    # ---------- 解包（白名单式白口处理） ----------
+    # ---------- Unpack (whiteout handling) ----------
 
     @staticmethod
     def _decompress(data: bytes, media_type: str) -> bytes:
@@ -275,7 +278,7 @@ class Store:
             p = subprocess.run(["zstd", "-d", "--stdout"], input=data,
                                capture_output=True, check=True)
             return p.stdout
-        return data  # 未压缩层
+        return data  # uncompressed layer
 
     def _unpack_layers(self, manifest: dict, ref: Reference, headers, rootfs: str):
         for layer in manifest["layers"]:
@@ -289,7 +292,8 @@ class Store:
 
     @staticmethod
     def _apply_tar(raw: bytes, rootfs: str):
-        """按 OCI 约定应用 tar 层：.wh. 白口文件转删除/清空。"""
+        """Apply a tar layer per OCI conventions: .wh. whiteouts become
+        deletions/clearing."""
         import io
         import tarfile
         with tarfile.open(fileobj=io.BytesIO(raw)) as tf:
@@ -298,7 +302,7 @@ class Store:
                 base = os.path.basename(name)
                 dirname = os.path.dirname(name)
                 if base == ".wh..wh..opq":
-                    # 不透明目录：清空目标目录
+                    # Opaque directory: clear the target directory
                     target = os.path.join(rootfs, dirname)
                     if os.path.isdir(target):
                         for entry in os.listdir(target):
@@ -313,18 +317,19 @@ class Store:
                     elif os.path.exists(target):
                         os.remove(target)
                     continue
-                # 路径安全
+                # Path safety
                 dest = os.path.realpath(os.path.join(rootfs, name))
                 if not dest.startswith(os.path.realpath(rootfs) + os.sep):
                     continue
                 try:
-                    # filter='tar'：OCI 层中绝对路径符号链接合法（在容器根内解析）；
-                    # 路径逃逸已由上方 realpath 检查防护
+                    # filter='tar': absolute-path symlinks are legal in OCI
+                    # layers (resolved within the container root); path
+                    # escapes are already guarded by the realpath check above
                     tf.extract(m, rootfs, filter='tar')
                 except (OSError, KeyError) as e:
                     print(f"podwisp: layer extract skip {name}: {e}", file=sys.stderr)
 
-    # ---------- 查询 ----------
+    # ---------- Queries ----------
 
     def image_dir(self, image_id: str) -> str:
         return os.path.join(self.images, image_id.replace(":", "_"))
@@ -334,7 +339,7 @@ class Store:
             return json.load(f)
 
     def resolve(self, ref_str: str):
-        """ref -> image_id；本地不存在则拉取。"""
+        """ref -> image_id; pulls from the registry when absent locally."""
         ref = Reference(ref_str)
         ref_file = os.path.join(self.refs, ref.original.replace("/", "_"))
         if os.path.exists(ref_file):

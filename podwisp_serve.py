@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""podwisp 服务层：unix socket 上的 Docker Engine API 兼容子集。
+"""podwisp service layer: Docker Engine API compatible subset over a unix socket.
 
-设计：
-- 无常驻进程：配合 systemd socket activation（podwisp.socket）按需拉起，
-  最后一个连接关闭、无容器运行时进程自然退出。
-- 与 CLI 共用同一套 ContainerRuntime/Store 内核，避免两套逻辑漂移。
-- 路径前缀 /v1.41（docker CLI 会带版本前缀），同时接受无前缀路径。
+Design:
+- No resident process: started on demand via systemd socket activation
+  (podwisp.socket); exits naturally once the last connection closes and no
+  container runtime processes remain.
+- Shares the same ContainerRuntime/Store core as the CLI, keeping a single
+  source of truth.
+- Path prefix /v1.41 (docker CLI sends a version prefix); unprefixed paths
+  are also accepted.
 """
 
 import argparse
@@ -17,7 +20,7 @@ import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 class UnixHTTPServer(HTTPServer):
-    """http.server 未内置的 AF_UNIX HTTP 服务器。"""
+    """AF_UNIX HTTP server, not shipped with http.server."""
     address_family = socket.AF_UNIX
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -33,12 +36,12 @@ def _strip_version(path: str) -> str:
 
 
 class ApiHandler(BaseHTTPRequestHandler):
-    runtime = None   # 由 serve() 注入
+    runtime = None   # injected by serve()
     store = None
 
-    # ---------- 基础 ----------
+    # ---------- Basics ----------
 
-    def log_message(self, fmt, *a):  # 静默访问日志
+    def log_message(self, fmt, *a):  # silence access log
         pass
 
     def _json(self, code, data):
@@ -77,10 +80,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._json(500, {"message": str(e)})
 
     def _cli_route(self):
-        """通用 CLI 远程执行端点：{argv:[...]} -> {rc, stdout, stderr}。
+        """Generic CLI remote-exec endpoint: {argv:[...]} -> {rc, stdout, stderr}.
 
-        复用 podwisp.py 的命令表分发，重定向 stdout/stderr 并捕获
-        SystemExit（die() 在线程中退出会杀死 serve 进程）。
+        Reuses podwisp.py's command dispatch, redirecting stdout/stderr and
+        catching SystemExit (die() exiting in a thread would kill the serve
+        process).
         """
         import io
         length = int(self.headers.get("Content-Length", 0))
@@ -96,7 +100,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         rc = 1
         try:
             import podwisp
-            podwisp.CAPTURE = True  # runtime.exec 捕获子进程输出回传
+            podwisp.CAPTURE = True  # runtime.exec captures child output
             ns = argparse.Namespace(version=False,
                                     command=argv[0], rest=argv[1:])
             rc = podwisp.run_handler(ns)
@@ -118,7 +122,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return
         self._json(404, {"message": f"not implemented: {method} {path}"})
 
-    # 路由表：(HTTP 方法, 路径正则, 处理函数)；正则分组作为参数传入
+    # Route table: (HTTP method, path regex, handler); regex groups are passed
+    # as arguments
     ROUTES = [
         ("GET", re.compile(r"^/_ping$"), "_ping_route"),
         ("GET", re.compile(r"^/version$"), "_version_route"),
@@ -200,6 +205,6 @@ def serve(socket_path: str, cfg: dict):
     if os.path.exists(socket_path):
         os.remove(socket_path)
     httpd = UnixHTTPServer(socket_path, ApiHandler)
-    os.chmod(socket_path, 0o700)  # 仅本用户可访问（≈docker.sock 威胁模型）
+    os.chmod(socket_path, 0o700)  # owner-only access (≈docker.sock threat model)
     print(f"podwisp serve: listening on {socket_path}", flush=True)
     httpd.serve_forever()

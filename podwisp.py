@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""podwisp — 轻量级容器引擎，Podman/Docker CLI 子集。
+"""podwisp — a lightweight container engine, Podman/Docker CLI subset.
 
-无守护进程；运行时层可插拔（任意 OCI runtime，默认 crun）。
+Daemonless; pluggable runtime layer (any OCI runtime, crun by default).
 """
 
 import argparse
@@ -17,7 +17,7 @@ from lib.store import RegistryError, Store  # noqa: E402
 
 VERSION = "0.1.0"
 
-# serve 的 /podwisp/cli 远程执行时置位：runtime.exec 捕获子进程输出回传
+# Set when serving /podwisp/cli: runtime.exec captures child output for the client
 CAPTURE = False
 
 DEFAULT_CONFIG = {
@@ -41,7 +41,7 @@ def load_config():
 
 
 def parse_run_args(argv: list) -> dict:
-    """手工解析 run/create 参数（保持对 podman/docker 风格的宽容）。"""
+    """Manually parse run/create flags (tolerant of podman/docker style)."""
     args = {
         "detach": False, "rm": False, "name": None, "network": "host",
         "env": [], "mounts": [], "command": [], "workdir": None,
@@ -89,14 +89,15 @@ def parse_run_args(argv: list) -> dict:
             args["hostname"] = argv[i]
         elif a == "--pod":
             i += 1
-            args["pod"] = argv[i]  # 接受并忽略（见 docs/contract.md）
+            args["pod"] = argv[i]  # accepted and ignored (docs/contract.md)
         elif a in ("-it", "-ti", "-t", "-i", "--tty", "--interactive"):
-            pass  # 接受并忽略
+            pass  # accepted and ignored
         elif a in ("--rm=",):
             pass
         elif a.startswith("-") and a != "--":
-            # 未识别的开关：image 之前宽容跳过（可带值则跳过下一个）；
-            # image 之后出现的短开关属于容器命令（如 sh 的 -c）
+            # Unknown flag: skipped before the image (consuming its value if
+            # any); after the image, short flags belong to the container
+            # command (e.g. sh's -c)
             if args["image_ref"] is None:
                 if a in ("--entrypoint", "--user", "--memory", "--cpus"):
                     i += 1
@@ -124,13 +125,13 @@ def parse_mount(mount_str: str) -> dict:
         src, dst = parts[0], parts[1]
         opts = parts[2] if len(parts) > 2 else ""
         if not src.startswith("/") and not src.startswith("~"):
-            src = os.path.abspath(src)  # 相对路径按 compose 语义基于 cwd
+            src = os.path.abspath(src)  # compose semantics: relative to cwd
         src = os.path.expanduser(src)
         return {"source": src, "destination": dst, "rw": "ro" not in opts.split(",")}
     raise ValueError(f"bad mount: {mount_str}")
 
 
-# ---------- 子命令实现 ----------
+# ---------- Subcommand implementations ----------
 
 def cmd_pull(rt: ContainerRuntime, store: Store, args):
     for img in args.rest:
@@ -154,7 +155,7 @@ def cmd_run(rt: ContainerRuntime, store: Store, args, create_only=False):
         rt.start(name)
         print(name)
     else:
-        # 前台：unshare 内挂 overlay 后 crun run
+        # Foreground: overlay mounted inside unshare, then crun run
         import subprocess
         ret = subprocess.run(rt.foreground_cmd(name))
         if ra["rm"]:
@@ -208,7 +209,7 @@ def cmd_inspect(rt: ContainerRuntime, store: Store, args):
             status = rt.status(name) if meta else "unknown"
             print(status)
         return 0
-    # 完整 JSON 数组
+    # Full JSON array
     out = []
     for name in names:
         meta = ctrs.get(name)
@@ -289,10 +290,10 @@ def cmd_version(rt: ContainerRuntime, store: Store, args):
     return 0
 
 
-# podman-compose 会探测的 pod/network/volume 子命令：接受并忽略
+# pod/network/volume subcommands probed by podman-compose: accepted and ignored
 def cmd_passthrough(rt: ContainerRuntime, store: Store, args):
     if args.rest and args.rest[0] in ("exists", "inspect"):
-        # exists/inspect 语义：不存在时返回非 0
+        # exists/inspect semantics: non-zero when the target is absent
         target = args.rest[1] if len(args.rest) > 1 else ""
         known = target in rt.list()
         return 0 if (known or args.command in ("network", "volume", "pod", "secret")) else 1
@@ -340,7 +341,7 @@ def cmd_serve(rt: ContainerRuntime, store: Store, args):
     return 0
 
 
-# 命令表：统一签名 (rt, store, args) -> int
+# Command table: unified signature (rt, store, args) -> int
 COMMANDS = {
     "pull": cmd_pull,
     "run": cmd_run,
@@ -363,87 +364,89 @@ COMMANDS = {
     "secret": cmd_passthrough,
 }
 
-# 子命令帮助：一句话说明 + 用法模板
+# Subcommand help: one-line description + usage template
 COMMAND_HELP = {
-    "pull": "拉取镜像到本地存储",
-    "run": "运行一个新容器",
-    "create": "创建容器但不启动（podman-compose 使用）",
-    "start": "启动已创建的容器",
-    "stop": "停止容器",
-    "rm": "删除容器",
-    "kill": "强制终止容器",
-    "exec": "在运行中的容器内执行命令",
-    "ps": "列出容器",
-    "inspect": "查看容器/镜像详情",
-    "wait": "等待容器停止",
-    "images": "列出本地镜像",
-    "build": "从 Dockerfile 构建镜像（Python 后端，支持缓存）",
-    "serve": "启动 unix socket 服务（Docker Engine API 子集）",
-    "version": "显示版本",
-    "pod": "pod 兼容占位（podman-compose 探测用，接受并忽略）",
-    "network": "网络兼容占位（接受并忽略）",
-    "volume": "卷兼容占位（接受并忽略）",
-    "secret": "secret 兼容占位（接受并忽略）",
+    "pull": "Pull an image into local storage",
+    "run": "Run a new container",
+    "create": "Create a container without starting it (podman-compose)",
+    "start": "Start a created container",
+    "stop": "Stop a container",
+    "rm": "Remove containers",
+    "kill": "Force kill a container",
+    "exec": "Run a command inside a running container",
+    "ps": "List containers",
+    "inspect": "Show container/image details",
+    "wait": "Wait for a container to stop",
+    "images": "List local images",
+    "build": "Build an image from a Dockerfile (Python backend, cached)",
+    "serve": "Start the unix socket server (Docker Engine API subset)",
+    "version": "Show the version",
+    "pod": "Pod compat placeholder (accepted and ignored)",
+    "network": "Network compat placeholder (accepted and ignored)",
+    "volume": "Volume compat placeholder (accepted and ignored)",
+    "secret": "Secret compat placeholder (accepted and ignored)",
 }
 
-# 各命令的用法模板（rest 部分的参数说明）
+# Usage templates for each command (the "rest" arguments)
 COMMAND_USAGE = {
-    "pull": "pull <镜像引用>...",
-    "run": "run [-d] [--rm] [--name N] [--network=host|pasta|none] [-v 主机:容器[:ro]] "
-           "[-e K=V] [-w 目录] [-p 宿主:容器] <镜像> [命令...]",
-    "create": "create [同 run 参数] <镜像>",
-    "start": "start <容器名>...",
-    "stop": "stop <容器名>...",
-    "rm": "rm <容器名>...",
-    "kill": "kill <容器名>...",
-    "exec": "exec <容器名> <命令> [参数...]",
+    "pull": "pull <image-ref>...",
+    "run": "run [-d] [--rm] [--name N] [--network=host|pasta|none] [-v host:ctr[:ro]] "
+           "[-e K=V] [-w dir] [-p host:ctr] <image> [command...]",
+    "create": "create [same options as run] <image>",
+    "start": "start <container>...",
+    "stop": "stop <container>...",
+    "rm": "rm <container>...",
+    "kill": "kill <container>...",
+    "exec": "exec <container> <command> [args...]",
     "ps": "ps",
-    "inspect": "inspect [--format={{.State.Status}}] <名称>...",
-    "wait": "wait <容器名>...",
+    "inspect": "inspect [--format={{.State.Status}}] <name>...",
+    "wait": "wait <container>...",
     "images": "images",
-    "build": "build [-t 标签] [-f Dockerfile 路径] <上下文目录>",
-    "serve": "serve [socket 路径]（默认 /tmp/ai-tmp/podwisp-*/serve.sock）",
+    "build": "build [-t tag] [-f Dockerfile path] <context dir>",
+    "serve": "serve [socket path] (default /tmp/ai-tmp/podwisp-*/serve.sock)",
     "version": "version",
-    "pod": "pod [create|exists ...]（忽略）",
-    "network": "network [create|exists ...]（忽略）",
-    "volume": "volume [create|inspect ...]（忽略）",
-    "secret": "secret ...（忽略）",
+    "pod": "pod [create|exists ...] (ignored)",
+    "network": "network [create|exists ...] (ignored)",
+    "volume": "volume [create|inspect ...] (ignored)",
+    "secret": "secret ... (ignored)",
 }
-# serve 是长驻命令，独立于命令表（在 main 中直接处理）
+# serve is a long-running command, handled directly in main (not via the table)
+
 
 
 def print_overview():
-    """无命令时的自定义概览：分组列出全部子命令。"""
+    """Grouped overview of all subcommands (shown when no command is given)."""
     groups = [
-        ("容器生命周期", ["run", "create", "start", "stop", "rm", "kill", "exec"]),
-        ("镜像", ["pull", "images", "build"]),
-        ("查询", ["ps", "inspect", "wait", "version"]),
-        ("服务", ["serve"]),
-        ("兼容占位", ["pod", "network", "volume", "secret"]),
+        ("Container lifecycle",
+         ["run", "create", "start", "stop", "rm", "kill", "exec"]),
+        ("Images", ["pull", "images", "build"]),
+        ("Queries", ["ps", "inspect", "wait", "version"]),
+        ("Service", ["serve"]),
+        ("Compat placeholders", ["pod", "network", "volume", "secret"]),
     ]
-    print("podwisp —— 轻量无守护进程容器引擎（兼容 Podman CLI 子集，"
-          "可配合 podman-compose 使用）")
-    print(f"\n用法: podwisp <命令> [参数...]\n")
+    print("podwisp — lightweight daemonless container engine "
+          "(Podman CLI subset, works with podman-compose)")
+    print(f"\nUsage: podwisp <command> [args...]\n")
     for title, cmds in groups:
         print(f"{title}:")
         for c in cmds:
             print(f"  {c:<10} {COMMAND_HELP[c]}")
-    print(f"\n示例:\n"
+    print(f"\nExamples:\n"
           f"  podwisp run --rm alpine:latest echo hello\n"
           f"  podwisp run -d --name web --network=host -p 8080:80 alpine:latest sleep 60\n"
           f"  podwisp exec web node --version\n"
           f"  podwisp build -t myapp:latest ./ctx\n"
           f"  podwisp serve /tmp/podwisp.sock\n"
-          f"\n各命令详细参数: podwisp <命令> --help")
+          f"\nPer-command details: podwisp <command> --help")
 
 
 def print_command_help(cmd: str):
-    print(f"用法: podwisp {COMMAND_USAGE[cmd]}")
+    print(f"Usage: podwisp {COMMAND_USAGE[cmd]}")
     print(f"\n{COMMAND_HELP[cmd]}")
 
 
 def resolve_host(args) -> str:
-    """客户端 socket 解析优先级：-H/--host > PODWISP_SOCKET > 本地执行。"""
+    """Client socket resolution order: -H/--host > PODWISP_SOCKET > local."""
     if args.command in ("-H", "--host") and args.rest:
         return args.rest[0]
     if args.command.startswith("--host="):
@@ -452,7 +455,9 @@ def resolve_host(args) -> str:
 
 
 def remote_request(socket_path: str, argv: list):
-    """把命令转发给 serve 的 /podwisp/cli 端点，返回 (rc, stdout, stderr)。"""
+    """Forward the command to serve's /podwisp/cli endpoint.
+
+    Returns (rc, stdout, stderr)."""
     import http.client
     import json as _json
 
@@ -478,7 +483,7 @@ def remote_request(socket_path: str, argv: list):
 
 
 def run_handler(args) -> int:
-    """命令分发入口（serve 的 /podwisp/cli 远程执行也复用此函数）。"""
+    """Command dispatch entry (also reused by serve's /podwisp/cli remote exec)."""
     cfg = load_config()
     store = Store(cfg["store_root"])
     rt = ContainerRuntime(cfg["runtime"], cfg["run_root"], store)
@@ -492,7 +497,7 @@ def run_handler(args) -> int:
 
     handler = COMMANDS.get(args.command)
     if handler is None:
-        die(f"unknown command: {args.command}（见 docs/contract.md 支持范围）")
+        die(f"unknown command: {args.command} (see docs/contract.md)")
     try:
         return handler(rt, store, args)
     except (RuntimeError_, RegistryError) as e:
@@ -500,14 +505,15 @@ def run_handler(args) -> int:
 
 
 def default_socket() -> str:
-    """serve 监听 / 客户端连接的默认 socket 路径。"""
-    return "/tmp/ai-tmp/podwisp-20261229/serve.sock"
+    """Default socket path for serve and the remote client."""
+    return "/tmp/podwisp.sock"
 
 
 def resolve_host(argv: list):
-    """客户端 socket 解析：-H/--host 显式指定 > PODWISP_SOCKET > 本地执行。
+    """Client socket resolution: -H/--host > PODWISP_SOCKET > local exec.
 
-    返回 (host, 剩余 argv)。仅支持作为全局选项置于子命令之前。
+    Returns (host, remaining argv). Only supported as a global option before
+    the subcommand.
     """
     if len(argv) >= 2 and argv[0] in ("-H", "--host"):
         return argv[1], argv[2:]
@@ -522,15 +528,17 @@ def main():
     sys.argv = [sys.argv[0], *argv]
 
     parser = argparse.ArgumentParser(prog="podwisp", add_help=False,
-                                     description="轻量无守护进程容器引擎，"
-                                                 "兼容 Podman CLI 子集")
+                                     description="A lightweight daemonless "
+                                                 "container engine, Podman "
+                                                 "CLI subset")
     parser.add_argument("-h", "--help", action="store_true",
-                        help="显示帮助与全部命令")
+                        help="Show help and all commands")
     parser.add_argument("--version", action="store_true")
-    parser.add_argument("command", nargs="?", metavar="命令",
-                        help="podman 风格子命令（无参数时显示概览；"
-                             "可用 -H/--host 或 PODWISP_SOCKET 走远程）")
-    parser.add_argument("rest", nargs=argparse.REMAINDER, metavar="参数...")
+    parser.add_argument("command", nargs="?", metavar="command",
+                        help="podman-style subcommand (no args shows the "
+                             "overview; use -H/--host or PODWISP_SOCKET "
+                             "for remote)")
+    parser.add_argument("rest", nargs=argparse.REMAINDER, metavar="args...")
     args = parser.parse_args()
 
     if args.version:
@@ -541,14 +549,14 @@ def main():
         print_overview()
         return 0
 
-    # 子命令级帮助：podwisp <命令> --help
+    # Subcommand-level help: podwisp <command> --help
     if "--help" in args.rest or "-h" in args.rest:
         if args.command in COMMAND_USAGE:
             print_command_help(args.command)
             return 0
 
-    # 客户端模式：-H/--host 显式指定，或 PODWISP_SOCKET 环境变量；
-    # serve 命令本身始终本地执行
+    # Client mode: explicit -H/--host, or the PODWISP_SOCKET environment
+    # variable; the serve command itself always runs locally
     if remote_host and args.command != "serve":
         rc, out, err = remote_request(remote_host,
                                       [args.command, *args.rest])

@@ -1,34 +1,33 @@
-"""podwisp 网络层。
+"""podwisp network layer.
 
-模式：
-    host        继承宿主网络（直通，无 netns）
-    none        独立 netns，无外部连接
-    pasta       （默认）netns keeper + pasta --netns 附加（podman 同款模型），
-                支持 -p 端口映射
-    netavark    多容器 bridge + aardvark-dns（后续实现）
-    cni         containernetworking-plugins invoker（后续实现）
+Modes:
+    host        Inherit the host network namespace (no netns)
+    none        Own netns, no external connectivity
+    pasta       (default) netns keeper + pasta --netns attach (podman-style),
+                supports -p port mapping
+    netavark    Multi-container bridge + aardvark-dns (future work)
+    cni         containernetworking-plugins invoker (future work)
 
-设计说明（嵌套环境实测结论）：
-    在 unshare user-ns 内部再运行 pasta 会导致 tap 配置失败（容器 netns
-    只有 lo）。因此采用 podman 模型：由 host 侧的 keeper 进程持有
-    user+mount+net 三个 namespace，pasta 以 --netns/--userns 附加配置网络，
-    crun 容器通过 config.json 的 ns path 加入同一组 namespace。
+Design note (measured in this nested environment):
+    Running pasta *inside* an unshare user-ns breaks the tap setup (the
+    container netns only has lo). Therefore we use the podman model: a
+    host-side keeper process holds user+mount+net namespaces, pasta attaches
+    with --netns/--userns to configure networking, and the crun container
+    joins the same namespaces via config.json paths.
 """
 
 import os
 import subprocess
 
-from shlex import join as shlex_join
-
-# overlay 挂载需要 user+mount ns；非 host 网络额外需要 net ns
+# Overlay mounting needs user+mount ns; non-host networks additionally need net ns
 _KEEPER_UNSHARE = ["unshare", "--user", "--map-root-user", "--mount", "--net"]
 
 
 def parse_ports(port_args) -> list:
-    """解析 -p/--publish 参数列表 -> pasta 转发参数。
+    """Parse -p/--publish arguments -> pasta forwarding arguments.
 
-    SPEC 语法（pasta -t）：[ADDR/]HOST_PORT:CONTAINER_PORT[/PROTO]
-    支持 8080:80、127.0.0.1:8080:80、53:53/udp、动态端口 -p 80（pasta 自动分配）。
+    SPEC syntax (pasta -t): [ADDR/]HOST_PORT:CONTAINER_PORT[/PROTO]
+    Supports 8080:80, 127.0.0.1:8080:80, 53:53/udp, dynamic -p 80 (auto port).
     """
     pasta_args = []
     for p in port_args or []:
@@ -39,10 +38,10 @@ def parse_ports(port_args) -> list:
             proto = f"/{proto}"
         parts = spec.split(":")
         if len(parts) == 1:
-            # 动态端口：容器端口 -> 宿主自动分配
+            # Dynamic port: container port -> auto-assigned host port
             pasta_args += ["-t", f"auto:{parts[0]}"]
         elif len(parts) == 2:
-            # pasta SPEC：HOST_PORT:CONTAINER_PORT
+            # pasta SPEC: HOST_PORT:CONTAINER_PORT
             pasta_args += ["-t", f"{parts[0]}:{parts[1]}{proto}"]
         else:
             host_ip, host_port, ctr_port = parts[-3], parts[-2], parts[-1]
@@ -51,10 +50,12 @@ def parse_ports(port_args) -> list:
 
 
 def start_keeper(run_root: str, name: str, ovl_opts: dict) -> dict:
-    """启动 netns keeper：持有 user+mount+net ns 并挂好 overlay。
+    """Start a netns keeper: holds user+mount+net namespaces and mounts the
+    overlay.
 
-    返回 {"pid": int, "netns": path, "userns": path, "mntns": path}。
-    容器（crun）通过 config.json 的 ns path 加入；keeper 退出即容器环境销毁。
+    Returns {"pid": int, "netns": path, "userns": path, "mntns": path}.
+    The container (crun) joins via config.json ns paths; keeper exit tears
+    the environment down.
     """
     state = os.path.join(run_root, "netns", name)
     os.makedirs(state, exist_ok=True)
@@ -88,11 +89,11 @@ def wait_netns_ready(netns_path: str, timeout: float = 3.0) -> bool:
 
 
 def pasta_attach(netns: str, userns: str, ports: list, log_path: str = None):
-    """pasta 以 --netns 附加到已有 netns（daemonize，随 netns 存活）。
+    """Attach pasta to an existing netns (daemonizes, lives with the netns).
 
-    daemonize 后的子进程会继承管道，因此用 Popen + poll 判断：
-    仍在后台运行 = 附加成功；已退出且非零 = 失败。
-    stderr 写入 log_path（若提供）以便诊断。
+    The daemonized child inherits the pipes, so use Popen + poll:
+    still running = attached; exited non-zero = failed.
+    stderr goes to log_path when provided (for diagnostics).
     """
     if log_path:
         os.makedirs(os.path.dirname(log_path), exist_ok=True)
@@ -107,10 +108,10 @@ def pasta_attach(netns: str, userns: str, ports: list, log_path: str = None):
     if log_path:
         err.close()
     import time
-    time.sleep(1.0)  # 给 pasta 完成 netns 配置的时间
+    time.sleep(1.0)  # give pasta time to configure the netns
     rc = proc.poll()
     if rc is None or rc == 0:
-        return  # 仍在后台转发中或已正常退出
+        return  # still forwarding in the background, or exited cleanly
     detail = ""
     if log_path and os.path.exists(log_path):
         with open(log_path, "r", errors="replace") as f:
@@ -119,7 +120,7 @@ def pasta_attach(netns: str, userns: str, ports: list, log_path: str = None):
 
 
 def stop_keeper(pid: int):
-    """杀掉 keeper：netns 删除后 pasta 自动退出。"""
+    """Kill the keeper: deleting the netns makes pasta exit as well."""
     import signal
     try:
         os.kill(pid, signal.SIGKILL)
@@ -131,10 +132,11 @@ DEVNULL = subprocess.DEVNULL
 
 
 def wrap_network_cmd(network: str, crun_args: list, ports: list) -> list:
-    """按网络模式包装 crun 启动命令（pasta 命令模式）。
+    """Wrap the crun start command per network mode (pasta command mode).
 
-    返回包装后的完整 argv（在 user-ns 内执行）。
-    --no-pidns：避免 pasta 的私有 PID ns 导致 crun 容器随父进程退出。
+    Returns the full argv (executed inside the user-ns).
+    --no-pidns: prevents the crun container from dying with the parent
+    process under pasta's private PID ns.
     """
     if network == "host":
         return crun_args
