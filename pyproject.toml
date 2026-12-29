@@ -9,10 +9,6 @@ description = "A lightweight, daemonless alternative to Docker and Podman: plugg
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "Apache-2.0" }
-dependencies = [
-    "PyYAML>=5.4",
-    "python-dotenv>=0.21",
-]
 
 [project.scripts]
 podwisp = "podwisp:main"
