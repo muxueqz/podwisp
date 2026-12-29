@@ -358,14 +358,92 @@ COMMANDS = {
     "volume": cmd_passthrough,
     "secret": cmd_passthrough,
 }
+
+# 子命令帮助：一句话说明 + 用法模板
+COMMAND_HELP = {
+    "pull": "拉取镜像到本地存储",
+    "run": "运行一个新容器",
+    "create": "创建容器但不启动（podman-compose 使用）",
+    "start": "启动已创建的容器",
+    "stop": "停止容器",
+    "rm": "删除容器",
+    "kill": "强制终止容器",
+    "exec": "在运行中的容器内执行命令",
+    "ps": "列出容器",
+    "inspect": "查看容器/镜像详情",
+    "wait": "等待容器停止",
+    "images": "列出本地镜像",
+    "build": "从 Dockerfile 构建镜像（Python 后端，支持缓存）",
+    "serve": "启动 unix socket 服务（Docker Engine API 子集）",
+    "version": "显示版本",
+    "pod": "pod 兼容占位（podman-compose 探测用，接受并忽略）",
+    "network": "网络兼容占位（接受并忽略）",
+    "volume": "卷兼容占位（接受并忽略）",
+    "secret": "secret 兼容占位（接受并忽略）",
+}
+
+# 各命令的用法模板（rest 部分的参数说明）
+COMMAND_USAGE = {
+    "pull": "pull <镜像引用>...",
+    "run": "run [-d] [--rm] [--name N] [--network=host|pasta|none] [-v 主机:容器[:ro]] "
+           "[-e K=V] [-w 目录] [-p 宿主:容器] <镜像> [命令...]",
+    "create": "create [同 run 参数] <镜像>",
+    "start": "start <容器名>...",
+    "stop": "stop <容器名>...",
+    "rm": "rm <容器名>...",
+    "kill": "kill <容器名>...",
+    "exec": "exec <容器名> <命令> [参数...]",
+    "ps": "ps",
+    "inspect": "inspect [--format={{.State.Status}}] <名称>...",
+    "wait": "wait <容器名>...",
+    "images": "images",
+    "build": "build [-t 标签] [-f Dockerfile 路径] <上下文目录>",
+    "serve": "serve [socket 路径]（默认 /tmp/ai-tmp/podwisp-*/serve.sock）",
+    "version": "version",
+    "pod": "pod [create|exists ...]（忽略）",
+    "network": "network [create|exists ...]（忽略）",
+    "volume": "volume [create|inspect ...]（忽略）",
+    "secret": "secret ...（忽略）",
+}
 # serve 是长驻命令，独立于命令表（在 main 中直接处理）
+
+
+def print_overview():
+    """无命令时的自定义概览：分组列出全部子命令。"""
+    groups = [
+        ("容器生命周期", ["run", "create", "start", "stop", "rm", "kill", "exec"]),
+        ("镜像", ["pull", "images", "build"]),
+        ("查询", ["ps", "inspect", "wait", "version"]),
+        ("服务", ["serve"]),
+        ("兼容占位", ["pod", "network", "volume", "secret"]),
+    ]
+    print("podwisp —— 轻量无守护进程容器引擎（兼容 Podman CLI 子集，"
+          "可配合 podman-compose 使用）")
+    print(f"\n用法: podwisp <命令> [参数...]\n")
+    for title, cmds in groups:
+        print(f"{title}:")
+        for c in cmds:
+            print(f"  {c:<10} {COMMAND_HELP[c]}")
+    print(f"\n示例:\n"
+          f"  podwisp run --rm alpine:latest echo hello\n"
+          f"  podwisp run -d --name web --network=host -p 8080:80 alpine:latest sleep 60\n"
+          f"  podwisp exec web node --version\n"
+          f"  podwisp build -t myapp:latest ./ctx\n"
+          f"  podwisp serve /tmp/podwisp.sock\n"
+          f"\n各命令详细参数: podwisp <命令> --help")
+
+
+def print_command_help(cmd: str):
+    print(f"用法: podwisp {COMMAND_USAGE[cmd]}")
+    print(f"\n{COMMAND_HELP[cmd]}")
 
 
 def main():
     parser = argparse.ArgumentParser(prog="podwisp", add_help=True)
     parser.add_argument("--version", action="store_true")
-    parser.add_argument("command", nargs="?", help="podman-style subcommand")
-    parser.add_argument("rest", nargs=argparse.REMAINDER)
+    parser.add_argument("command", nargs="?", metavar="命令",
+                        help="podman 风格子命令（无参数时显示概览）")
+    parser.add_argument("rest", nargs=argparse.REMAINDER, metavar="参数...")
     args = parser.parse_args()
 
     if args.version:
@@ -373,7 +451,14 @@ def main():
         return 0
     if not args.command:
         parser.print_help()
+        print_overview()
         return 0
+
+    # 子命令级帮助：podwisp <命令> --help
+    if "--help" in args.rest or "-h" in args.rest:
+        if args.command in COMMAND_USAGE:
+            print_command_help(args.command)
+            return 0
 
     cfg = load_config()
     store = Store(cfg["store_root"])
