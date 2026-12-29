@@ -53,41 +53,48 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def _ping_route(self):
+        self._json(200, {"OK": "OK"})
+
+    def _version_route(self):
+        self._json(200, {
+            "Version": "0.1.0",
+            "ApiVersion": API_VERSION,
+            "Os": "linux", "Arch": "amd64",
+        })
+
+    def _container_lifecycle(self, name, action):
+        try:
+            if action == "start":
+                self.runtime.start(name)
+            elif action == "stop":
+                self.runtime.stop(name, "TERM")
+            elif action == "kill":
+                self.runtime.stop(name, "KILL")
+            self._no_content()
+        except RuntimeError_ as e:
+            self._json(500, {"message": str(e)})
+
     def _route(self):
         path = _strip_version(self.path.split("?")[0])
-        method = self.command
-        # ping / version
-        if path == "/_ping":
-            self._json(200, {"OK": "OK"})
-            return
-        if path == "/version":
-            self._json(200, {
-                "Version": "0.1.0",
-                "ApiVersion": API_VERSION,
-                "Os": "linux", "Arch": "amd64",
-            })
-            return
-        m = re.match(r"^/containers/json$", path)
-        if m and method == "GET":
-            self._containers_list()
-            return
-        m = re.match(r"^/containers/([^/]+)/json$", path)
-        if m and method == "GET":
-            self._container_inspect(m.group(1))
-            return
-        m = re.match(r"^/containers/([^/]+)/(start|stop|kill)$", path)
-        if m and method == "POST":
-            self._container_lifecycle(m.group(1), m.group(2))
-            return
-        m = re.match(r"^/containers/([^/]+)$", path)
-        if m and method == "DELETE":
-            self._container_rm(m.group(1))
-            return
-        m = re.match(r"^/images/json$", path)
-        if m and method == "GET":
-            self._images_list()
-            return
+        for method, rx, handler in self.ROUTES:
+            m = rx.match(path)
+            if m and method == self.command:
+                getattr(self, handler)(*m.groups())
+                return
         self._json(404, {"message": f"not implemented: {method} {path}"})
+
+    # 路由表：(HTTP 方法, 路径正则, 处理函数)；正则分组作为参数传入
+    ROUTES = [
+        ("GET", re.compile(r"^/_ping$"), "_ping_route"),
+        ("GET", re.compile(r"^/version$"), "_version_route"),
+        ("GET", re.compile(r"^/containers/json$"), "_containers_list"),
+        ("GET", re.compile(r"^/containers/([^/]+)/json$"), "_container_inspect"),
+        ("POST", re.compile(r"^/containers/([^/]+)/(start|stop|kill)$"),
+         "_container_lifecycle"),
+        ("DELETE", re.compile(r"^/containers/([^/]+)$"), "_container_rm"),
+        ("GET", re.compile(r"^/images/json$"), "_images_list"),
+    ]
 
     do_GET = _route
     do_POST = _route
