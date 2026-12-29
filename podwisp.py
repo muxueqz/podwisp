@@ -125,6 +125,10 @@ def parse_mount(mount_str: str) -> dict:
         src, dst = parts[0], parts[1]
         opts = parts[2] if len(parts) > 2 else ""
         if not src.startswith("/") and not src.startswith("~"):
+            if "/" not in src and not src.startswith("."):
+                # bare name = named volume (docker/podman semantics)
+                return {"source": src, "destination": dst,
+                        "rw": "ro" not in opts.split(","), "volume": src}
             src = os.path.abspath(src)  # compose semantics: relative to cwd
         src = os.path.expanduser(src)
         return {"source": src, "destination": dst, "rw": "ro" not in opts.split(",")}
@@ -146,6 +150,11 @@ def cmd_run(rt: ContainerRuntime, store: Store, args, create_only=False):
     img_id = store.resolve(ra["image_ref"])
     image_cfg = store.image_config(img_id)
     ra["image_ref"] = ra["image_ref"]
+    # named volumes: auto-create on first use, resolve to the host path
+    for m in ra.get("mounts", []):
+        if m.get("volume"):
+            store.volume_create(m["volume"])
+            m["source"] = store.volume_path(m["volume"])
     name = rt.create(ra["name"], img_id, image_cfg, ra)
     if create_only:
         print(name)
@@ -382,6 +391,44 @@ def cmd_serve(rt: ContainerRuntime, store: Store, args):
     return 0
 
 
+def cmd_volume(rt: ContainerRuntime, store: Store, args):
+    """Real volume management: create/ls/rm/inspect (named volumes)."""
+    import shutil
+    rest = args.rest or []
+    sub = rest[0] if rest else "ls"
+    if sub == "create":
+        if len(rest) < 2:
+            die("volume create: name required")
+        print(store.volume_create(rest[1]))
+    elif sub in ("ls", "list"):
+        for v in store.volume_ls():
+            print(f"{v:<20} {store.volume_path(v)}")
+    elif sub == "rm":
+        if len(rest) < 2:
+            die("volume rm: name required")
+        name = rest[1]
+        if not os.path.isdir(store.volume_path(name)):
+            die(f"no such volume: {name}")
+        in_use = {m.get("volume") for c in rt.list().values()
+                  for m in c.get("mounts", []) if m.get("volume")}
+        if name in in_use:
+            die(f"volume {name} is in use by a container")
+        store.volume_rm(name)
+    elif sub == "inspect":
+        if len(rest) < 2:
+            die("volume inspect: name required")
+        name = rest[1]
+        if not os.path.isdir(store.volume_path(name)):
+            die(f"no such volume: {name}", code=1)
+        print(json.dumps({"Name": name,
+                          "Mountpoint": store.volume_path(name),
+                          "Driver": "local"}, indent=2))
+    elif sub == "exists":
+        name = rest[1] if len(rest) > 1 else ""
+        return 0 if os.path.isdir(store.volume_path(name)) else 1
+    return 0
+
+
 # Command table: unified signature (rt, store, args) -> int
 COMMANDS = {
     "pull": cmd_pull,
@@ -401,7 +448,7 @@ COMMANDS = {
     "serve": cmd_serve,
     "pod": cmd_passthrough,
     "network": cmd_network,
-    "volume": cmd_passthrough,
+    "volume": cmd_volume,
     "secret": cmd_passthrough,
 }
 
@@ -424,7 +471,7 @@ COMMAND_HELP = {
     "version": "Show the version",
     "pod": "Pod compat placeholder (accepted and ignored)",
     "network": "Manage user-defined networks (create/ls/rm)",
-    "volume": "Volume compat placeholder (accepted and ignored)",
+    "volume": "Manage named volumes (create/ls/rm/inspect)",
     "secret": "Secret compat placeholder (accepted and ignored)",
 }
 
@@ -448,7 +495,7 @@ COMMAND_USAGE = {
     "version": "version",
     "pod": "pod [create|exists ...] (ignored)",
     "network": "network [create|ls|rm|inspect] [name] [--subnet CIDR]",
-    "volume": "volume [create|inspect ...] (ignored)",
+    "volume": "volume [create|ls|rm|inspect] [name]",
     "secret": "secret ... (ignored)",
 }
 # serve is a long-running command, handled directly in main (not via the table)

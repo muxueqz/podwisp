@@ -348,3 +348,23 @@ class Store:
             if os.path.isdir(os.path.join(self.images, img_id.replace(":", "_"), "rootfs")):
                 return img_id
         return self.pull(ref_str)
+
+    # ---------- Named volumes ----------
+
+    def volume_path(self, name: str) -> str:
+        return os.path.join(self.root, "volumes", name)
+
+    def volume_create(self, name: str) -> str:
+        """Create a named volume (idempotent). Returns its host path."""
+        path = self.volume_path(name)
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def volume_ls(self) -> list:
+        vdir = os.path.join(self.root, "volumes")
+        if os.path.isdir(vdir):
+            return sorted(os.listdir(vdir))
+        return []
+
+    def volume_rm(self, name: str):
+        shutil.rmtree(self.volume_path(name))
