@@ -12,9 +12,9 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from lib.net import NetworkError  # noqa: E402
 from lib.runtime import ContainerRuntime, RuntimeError_  # noqa: E402
 from lib.store import RegistryError, Store  # noqa: E402
-
 VERSION = "0.1.0"
 
 # Set when serving /podwisp/cli: runtime.exec captures child output for the client
@@ -300,6 +300,47 @@ def cmd_passthrough(rt: ContainerRuntime, store: Store, args):
     return 0
 
 
+def cmd_network(rt: ContainerRuntime, store: Store, args):
+    """Real network management: create/ls/rm/inspect (user-defined networks)."""
+    from lib import net
+    from lib.net import NetworkError
+    rest = args.rest or []
+    sub = rest[0] if rest else "ls"
+    try:
+        if sub == "create":
+            if len(rest) < 2:
+                die("network create: name required")
+            name = rest[1]
+            subnet = None
+            if "--subnet" in rest:
+                subnet = rest[rest.index("--subnet") + 1]
+            cfg = net.create_network(rt.run_root, name, subnet)
+            print(cfg["name"])
+        elif sub in ("ls", "list"):
+            for n, c in net.load_networks(rt.run_root).items():
+                print(f"{n:<20} {c['subnet']:<18} {c['driver']}")
+        elif sub == "rm":
+            if len(rest) < 2:
+                die("network rm: name required")
+            nets = net.load_networks(rt.run_root)
+            if rest[1] not in nets:
+                die(f"no such network: {rest[1]}")
+            del nets[rest[1]]
+            net.save_networks(rt.run_root, nets)
+        elif sub == "inspect":
+            name = rest[1] if len(rest) > 1 else die("network inspect: name required")
+            nets = net.load_networks(rt.run_root)
+            if name not in nets:
+                return 1
+            print(json.dumps(nets[name], indent=2))
+        elif sub in ("exists",):
+            name = rest[1] if len(rest) > 1 else ""
+            return 0 if name in net.load_networks(rt.run_root) else 1
+    except NetworkError as e:
+        die(str(e))
+    return 0
+
+
 def cmd_build(rt: ContainerRuntime, store: Store, args):
     from lib.build import PythonBuilder, BuildError
     rest = args.rest
@@ -359,7 +400,7 @@ COMMANDS = {
     "build": cmd_build,
     "serve": cmd_serve,
     "pod": cmd_passthrough,
-    "network": cmd_passthrough,
+    "network": cmd_network,
     "volume": cmd_passthrough,
     "secret": cmd_passthrough,
 }
@@ -382,7 +423,7 @@ COMMAND_HELP = {
     "serve": "Start the unix socket server (Docker Engine API subset)",
     "version": "Show the version",
     "pod": "Pod compat placeholder (accepted and ignored)",
-    "network": "Network compat placeholder (accepted and ignored)",
+    "network": "Manage user-defined networks (create/ls/rm)",
     "volume": "Volume compat placeholder (accepted and ignored)",
     "secret": "Secret compat placeholder (accepted and ignored)",
 }
@@ -406,7 +447,7 @@ COMMAND_USAGE = {
     "serve": "serve [socket path] (default /tmp/ai-tmp/podwisp-*/serve.sock)",
     "version": "version",
     "pod": "pod [create|exists ...] (ignored)",
-    "network": "network [create|exists ...] (ignored)",
+    "network": "network [create|ls|rm|inspect] [name] [--subnet CIDR]",
     "volume": "volume [create|inspect ...] (ignored)",
     "secret": "secret ... (ignored)",
 }
@@ -500,7 +541,7 @@ def run_handler(args) -> int:
         die(f"unknown command: {args.command} (see docs/contract.md)")
     try:
         return handler(rt, store, args)
-    except (RuntimeError_, RegistryError) as e:
+    except (RuntimeError_, RegistryError, NetworkError) as e:
         die(str(e))
 
 

@@ -16,7 +16,9 @@ Design note (measured in this nested environment):
     joins the same namespaces via config.json paths.
 """
 
+import json
 import os
+import shutil
 import subprocess
 
 # Overlay mounting needs user+mount ns; non-host networks additionally need net ns
@@ -142,5 +144,175 @@ def wrap_network_cmd(network: str, crun_args: list, ports: list) -> list:
         return crun_args
     if network == "none":
         return ["unshare", "--net", "--", *crun_args]
+    if network != "pasta":
+        # user-defined bridge network: the netns comes from config paths
+        # (wired by the netavark/CNI invoker), no wrapping needed here
+        return crun_args
     pasta_args = ["--no-pidns", "--config-net", *parse_ports(ports)]
     return ["pasta", *pasta_args, "--", *crun_args]
+
+
+# ---------- User-defined networks (netavark / CNI backends) ----------
+
+class NetworkError(Exception):
+    pass
+
+
+def networks_path(run_root: str) -> str:
+    return os.path.join(run_root, "networks.json")
+
+
+def load_networks(run_root: str) -> dict:
+    path = networks_path(run_root)
+    if os.path.exists(path):
+        with open(path) as f:
+            return json.load(f)
+    return {}
+
+
+def save_networks(run_root: str, nets: dict):
+    path = networks_path(run_root)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(nets, f, indent=2)
+    os.replace(tmp, path)
+
+
+def create_network(run_root: str, name: str, subnet: str = None,
+                   driver: str = "bridge") -> dict:
+    """Register a user-defined network. Subnet auto-allocates 10.<n>.0.0/24."""
+    nets = load_networks(run_root)
+    if name in nets:
+        raise NetworkError(f"network {name} already exists")
+    if not subnet:
+        used = {n.get("subnet", "").split(".")[1] for n in nets.values()}
+        for i in range(10, 255):
+            if str(i) not in used:
+                subnet = f"10.{i}.0.0/24"
+                break
+        if not subnet:
+            raise NetworkError("no free subnet in 10.x.0.0/24 range")
+    cfg = {"name": name, "driver": driver, "subnet": subnet,
+           "gateway": subnet.rsplit(".", 2)[0] + ".1"}
+    nets[name] = cfg
+    save_networks(run_root, nets)
+    return cfg
+
+
+def _ensure_binary(binary: str):
+    if not shutil.which(binary):
+        raise NetworkError(
+            f"{binary} not found in PATH — install it (or its package) to use "
+            f"this network backend; 'pasta' remains the default rootless path")
+
+
+def start_netns_holder(run_root: str, name: str) -> dict:
+    """Start a per-container netns holder for bridge-mode containers.
+
+    netavark/CNI wire the interface into this netns; the container then joins
+    it via config.json ns paths (same mechanism as the pasta keeper).
+    """
+    state = os.path.join(run_root, "netns", name)
+    os.makedirs(state, exist_ok=True)
+    log = open(os.path.join(state, "holder.log"), "w")
+    proc = subprocess.Popen(["unshare", "--user", "--map-root-user", "--net",
+                             "sleep", "infinity"],
+                            stdout=DEVNULL, stderr=log,
+                            start_new_session=True)
+    log.close()
+    return {"pid": proc.pid,
+            "netns": f"/proc/{proc.pid}/ns/net",
+            "userns": f"/proc/{proc.pid}/ns/user",
+            "mntns": f"/proc/{proc.pid}/ns/mnt"}
+
+
+def netavark_setup(net_cfg: dict, holder: dict, container_name: str,
+                   ports: list) -> dict:
+    """Invoke `netavark setup` for a container netns.
+
+    netavark wires the bridge/veth and assigns an address; aardvark-dns is
+    managed by netavark when the network includes a dns server. Returns the
+    parsed result JSON (contains the assigned address).
+    """
+    _ensure_binary("netavark")
+    request = {
+        "name": container_name,
+        "networks": {net_cfg["name"]: {
+            "interface_name": f"pod{container_name[:6]}"[:12],
+            "subnets": [{"subnet": net_cfg["subnet"], "gateway": net_cfg["gateway"]}],
+            "static_ips": None,
+        }},
+        "port_mappings": [{"host_port": p.split(":")[0],
+                           "container_port": p.split(":")[-1],
+                           "protocol": "tcp"}
+                          for p in ports or []],
+    }
+    request_path = os.path.join(os.path.dirname(holder["netns"]), "netavark-in.json")
+    with open(request_path, "w") as f:
+        json.dump(request, f)
+    env = dict(os.environ, NETAVARK_CONFIG_FILE=request_path)
+    ret = subprocess.run(
+        ["netavark", "--netns", holder["netns"], "--rootless", "setup", net_cfg["name"]],
+        env=env, capture_output=True, text=True,
+    )
+    if ret.returncode != 0:
+        raise RuntimeError_(f"netavark setup failed: {ret.stderr.strip() or ret.stdout.strip()}")
+    try:
+        return json.loads(ret.stdout or "{}")
+    except ValueError:
+        return {}
+
+
+def netavark_teardown(net_cfg: dict, holder: dict, container_name: str):
+    """Invoke `netavark teardown` (best effort)."""
+    if not shutil.which("netavark"):
+        return
+    subprocess.run(["netavark", "--netns", holder["netns"], "--rootless",
+                    "teardown", net_cfg["name"]],
+                   capture_output=True, text=True)
+
+
+def cni_add(net_cfg: dict, holder: dict, container_name: str, ports: list) -> dict:
+    """Standard CNI ADD invocation (loopback -> bridge -> host-local IPAM).
+
+    Returns the CNI result JSON (contains the assigned IP).
+    """
+    _ensure_binary("bridge")
+    cni_bin_dir = os.environ.get("CNI_PATH", "/opt/cni/bin")
+    conf = {
+        "cniVersion": "1.0.0",
+        "name": net_cfg["name"],
+        "plugins": [
+            {"type": "loopback"},
+            {"type": "bridge", "bridge": "podwisp0", "isGateway": True,
+             "ipMasq": True, "ipam": {
+                 "type": "host-local", "subnet": net_cfg["subnet"],
+                 "gateway": net_cfg["gateway"]}},
+            {"type": "portmap", "capabilities": {"portMappings": True}},
+        ],
+    }
+    env = dict(os.environ,
+               CNI_COMMAND="ADD", CNI_CONTAINERID=container_name,
+               CNI_NETNS=holder["netns"], CNI_IFNAME="eth0",
+               CNI_PATH=cni_bin_dir)
+    ret = subprocess.run(
+        ["bridge"], env=env,
+        input=json.dumps(conf), capture_output=True, text=True,
+    )
+    if ret.returncode != 0:
+        raise RuntimeError_(f"CNI ADD failed: {ret.stderr.strip()}")
+    return json.loads(ret.stdout or "{}")
+
+
+def cni_del(net_cfg: dict, holder: dict, container_name: str):
+    """Standard CNI DEL invocation (best effort)."""
+    if not shutil.which("bridge"):
+        return
+    cni_bin_dir = os.environ.get("CNI_PATH", "/opt/cni/bin")
+    env = dict(os.environ,
+               CNI_COMMAND="DEL", CNI_CONTAINERID=container_name,
+               CNI_NETNS=holder["netns"], CNI_IFNAME="eth0",
+               CNI_PATH=cni_bin_dir)
+    subprocess.run(["bridge"], env=env, capture_output=True,
+                   input=json.dumps({"cniVersion": "1.0.0", "name": net_cfg["name"]}),
+                   text=True)

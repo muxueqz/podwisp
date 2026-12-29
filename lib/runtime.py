@@ -209,7 +209,27 @@ class ContainerRuntime:
         os.makedirs(os.path.join(bundle, "upper"), exist_ok=True)
         os.makedirs(os.path.join(bundle, "work"), exist_ok=True)
 
-        if self.overlay_ok and args.get("network", "host") == "host":
+        user_nets = net.load_networks(self.run_root)
+        if args.get("network") in user_nets and self.overlay_ok:
+            # user-defined bridge network: keeper mounts the overlay and holds
+            # the netns; the netavark/CNI invoker wires the interface and owns
+            # port forwarding
+            net_cfg = user_nets[args["network"]]
+            merged = os.path.join(bundle, "rootfs")
+            os.makedirs(merged, exist_ok=True)
+            keeper = net.start_keeper(
+                self.run_root, name,
+                {"lower": self.store.image_dir(image_id) + "/rootfs",
+                 "upper": os.path.join(bundle, "upper"),
+                 "work": os.path.join(bundle, "work"),
+                 "merged": merged})
+            args["ns"] = keeper
+            args["net_driver"] = net_cfg["driver"]
+            if net_cfg["driver"] == "cni":
+                net.cni_add(net_cfg, keeper, name, args.get("ports", []))
+            else:
+                net.netavark_setup(net_cfg, keeper, name, args.get("ports", []))
+        elif self.overlay_ok and args.get("network", "host") == "host":
             # host network: the overlay is mounted at startup inside the
             # unshare user+mount ns
             merged = os.path.join(bundle, "rootfs")
@@ -245,6 +265,7 @@ class ContainerRuntime:
             "detach": args.get("detach", False),
             "rm": args.get("rm", False),
             "network": args.get("network", "host"),
+            "net_driver": args.get("net_driver"),
             "ports": args.get("ports", []),
             "mounts": args.get("mounts", []),
             "keeper": args.get("ns"),
@@ -276,7 +297,7 @@ class ContainerRuntime:
             raise RuntimeError_(f"no such container: {name}")
         bundle = os.path.join(self.bundles, name)
         if meta["status"] == "created" and meta.get("detach"):
-            if meta.get("keeper") and meta["network"] != "host":
+            if meta.get("keeper") and meta["network"] != "host" and not meta.get("net_driver"):
                 # non-host network: the keeper has the overlay mounted and owns
                 # the netns; attach pasta
                 net.pasta_attach(meta["keeper"]["netns"], meta["keeper"]["userns"],
@@ -342,6 +363,13 @@ class ContainerRuntime:
                     meta = json.load(f)
                 keeper = meta.get("keeper")
                 if keeper and keeper.get("pid"):
+                    # best-effort invoker teardown before the keeper dies
+                    user_nets = net.load_networks(self.run_root)
+                    net_cfg = user_nets.get(meta.get("network") or "")
+                    if meta.get("net_driver") == "cni":
+                        net.cni_del(net_cfg, keeper, name)
+                    elif meta.get("net_driver") == "netavark" and net_cfg:
+                        net.netavark_teardown(net_cfg, keeper, name)
                     net.stop_keeper(keeper["pid"])
             except (OSError, ValueError):
                 pass
