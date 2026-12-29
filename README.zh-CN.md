@@ -23,6 +23,21 @@ podman-compose --podman-path ./podwisp -f compose.yaml up
 | 构建层 | 模块化后端：Python（默认）/ buildah（可选） |
 | 服务层 | unix socket + Docker Engine API 子集（serve） |
 
+## 安装
+
+单文件发布（zipapp 格式，目标机只需 Python 3.9+）：
+
+```sh
+# 从 GitHub Releases 下载后
+chmod +x podwisp && ./podwisp --version
+```
+
+或自行构建：
+
+```sh
+python3 build.py   # -> dist/podwisp（附 sha256）
+```
+
 ## 快速开始
 
 ```sh

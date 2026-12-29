@@ -24,6 +24,21 @@ podman-compose --podman-path ./podwisp -f compose.yaml up
 | Build | Modular backends: Python (default) / buildah (optional) |
 | Service | Unix socket + Docker Engine API subset (serve) |
 
+## Installation
+
+Single-file release (a zipapp — only needs Python 3.9+ on the target machine):
+
+```sh
+# download from GitHub Releases, then
+chmod +x podwisp && ./podwisp --version
+```
+
+Or build it yourself:
+
+```sh
+python3 build.py   # -> dist/podwisp (+ sha256)
+```
+
 ## Quick start
 
 ```sh
