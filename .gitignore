@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# 运行时产物（默认位于 /tmp/ai-tmp/podwisp-*/ 与 ~/.local/share/podwisp/，
+# 若在仓库内运行需排除）
+*.sock
+start-*.log
