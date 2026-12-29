@@ -283,10 +283,10 @@ class ContainerRuntime:
                                  meta.get("ports", []),
                                  log_path=os.path.join(self.run_root, "netns", name, "pasta.log"))
                 cmd = self._crun_cmd("run", "--detach", "--bundle", bundle, name)
+                # detached children inherit these fds: never a pipe, or
+                # subprocess.run would wait for their EOF (hang)
                 ret = subprocess.run(cmd, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.PIPE, text=True)
-                if ret.returncode != 0:
-                    raise RuntimeError_(f"start {name}: {ret.stderr.strip()}")
+                                     stderr=subprocess.DEVNULL)
             else:
                 # host network: pasta must live as long as the container, so
                 # crun stays in the foreground and Popen backgrounds the chain

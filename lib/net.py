@@ -101,7 +101,7 @@ def pasta_attach(netns: str, userns: str, ports: list, log_path: str = None):
     else:
         err = DEVNULL
     proc = subprocess.Popen(
-        ["pasta", "--no-splice", "--netns", netns, "--userns", userns,
+        ["pasta", "--netns", netns, "--userns", userns,
          "--config-net", *parse_ports(ports)],
         stdout=DEVNULL, stderr=err, start_new_session=True,
     )
