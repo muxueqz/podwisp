@@ -78,8 +78,13 @@ runtime = "crun"            # 任意 OCI runtime: crun | runc | youki | krun
 build_backend = "python"    # python | buildah
 network_backend = "pasta"   # pasta | netavark | cni
 store_root = "~/.local/share/podwisp"
-run_root = "/tmp/ai-tmp/podwisp-20261229"   # tmpfs 可用作 overlay upperdir
+run_root = ""               # 留空 = 自动解析（见下）
 ```
+
+`run_root` 解析顺序（取第一个可用项）：`PODWISP_RUN_ROOT` 环境变量 →
+`$XDG_RUNTIME_DIR/podwisp` → `/run/user/<uid>/podwisp` → `/tmp/podwisp-<uid>`
+→ `~/.local/share/podwisp/run`。当文件系统不适合 overlay upperdir 时，
+overlay 探测会自动回退为复制 rootfs 模式。
 
 环境变量：`PODWISP_SOCKET`（serve 监听/客户端连接的 unix socket）、
 `PODWISP_PROXY` / `https_proxy`（registry 访问），CLI 端可用 `-H <路径>`

@@ -79,8 +79,13 @@ runtime = "crun"            # any OCI runtime: crun | runc | youki | krun
 build_backend = "python"    # python | buildah
 network_backend = "pasta"   # pasta | netavark | cni
 store_root = "~/.local/share/podwisp"
-run_root = "/tmp/ai-tmp/podwisp-20261229"   # tmpfs works for overlay upperdir
+run_root = ""               # empty = auto-resolved (see below)
 ```
+
+`run_root` resolution order (first usable wins): `PODWISP_RUN_ROOT` env →
+`$XDG_RUNTIME_DIR/podwisp` → `/run/user/<uid>/podwisp` → `/tmp/podwisp-<uid>`
+→ `~/.local/share/podwisp/run`. The overlay probe falls back to a copied
+rootfs when the filesystem does not suit an upperdir.
 
 Environment variables: `PODWISP_SOCKET` (unix socket for serve/remote client),
 `PODWISP_PROXY` / `https_proxy` (registry access), plus `-H <path>` on the CLI

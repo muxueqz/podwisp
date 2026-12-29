@@ -23,8 +23,39 @@ CAPTURE = False
 DEFAULT_CONFIG = {
     "runtime": "crun",
     "store_root": "~/.local/share/podwisp",
-    "run_root": "/tmp/ai-tmp/podwisp-20261229",  # tmpfs：overlay upperdir 可用
+    "run_root": "",  # empty = auto-resolved (see resolve_run_root)
 }
+
+
+def resolve_run_root() -> str:
+    """Pick the first usable run_root.
+
+    Candidates, in order: PODWISP_RUN_ROOT, $XDG_RUNTIME_DIR/podwisp,
+    /run/user/<uid>/podwisp, /tmp/podwisp-<uid>, ~/.local/share/podwisp/run.
+    The overlay probe later decides whether the FS suits an upperdir, and
+    falls back to a copied rootfs when it does not.
+    """
+    candidates = []
+    env = os.environ.get("PODWISP_RUN_ROOT")
+    if env:
+        candidates.append(env)
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        candidates.append(os.path.join(xdg, "podwisp"))
+    candidates.append(f"/run/user/{os.getuid()}/podwisp")
+    candidates.append(f"/tmp/podwisp-{os.getuid()}")
+    candidates.append(os.path.expanduser("~/.local/share/podwisp/run"))
+    for cand in candidates:
+        try:
+            probe = os.path.join(cand, ".probe-write")
+            os.makedirs(cand, exist_ok=True)
+            with open(probe, "w") as f:
+                f.write("ok")
+            os.remove(probe)
+            return cand
+        except OSError:
+            continue
+    return os.path.expanduser("~/.local/share/podwisp/run")
 
 
 def load_config():
@@ -37,6 +68,8 @@ def load_config():
                 cfg.update(tomllib.load(f))
         except (OSError, ValueError):
             pass
+    if not cfg.get("run_root"):
+        cfg["run_root"] = resolve_run_root()
     return cfg
 
 

@@ -33,7 +33,7 @@ class ContainerRuntime:
 
     def __init__(self, runtime: str = "crun", run_root: str = None, store: Store = None):
         self.runtime = runtime
-        self.run_root = os.path.expanduser(run_root or "~/.local/run/podwisp")
+        self.run_root = os.path.expanduser(run_root or "~/.local/share/podwisp/run")
         self.store = store
         self.bundles = os.path.join(self.run_root, "bundles")
         os.makedirs(self.bundles, exist_ok=True)
