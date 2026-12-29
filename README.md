@@ -2,8 +2,9 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A lightweight, daemonless container engine with a Podman/Docker CLI subset.
-Works with **any OCI runtime** (crun, runc, youki, krun, …).
+A lightweight, daemonless alternative to Docker and Podman.
+Implements a Docker/Podman CLI subset and works with **any OCI runtime**
+(crun, runc, youki, krun, …).
 
 ## Overview
 

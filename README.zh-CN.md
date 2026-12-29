@@ -2,8 +2,9 @@
 
 [English](README.md) | 简体中文
 
-轻量级、无守护进程的容器引擎，实现 Podman/Docker CLI 子集。
-兼容**任意 OCI runtime**（crun、runc、youki、krun…）。
+轻量级、无守护进程的 Docker/Podman 替代品。
+实现 Docker/Podman CLI 子集，兼容**任意 OCI runtime**
+（crun、runc、youki、krun…）。
 
 ## 概述
 

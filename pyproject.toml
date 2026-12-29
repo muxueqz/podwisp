@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "podwisp"
 version = "0.1.0"
-description = "Lightweight daemonless container engine with a Podman/Docker-compatible CLI, pluggable OCI runtime backend, and a Docker Engine API over unix socket"
+description = "A lightweight, daemonless alternative to Docker and Podman: pluggable OCI runtime backend and a Docker Engine API over unix socket"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "Apache-2.0" }
