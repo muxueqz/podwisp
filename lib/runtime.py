@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from shlex import join as shlex_join
 
 from lib import net
@@ -391,6 +392,14 @@ class ContainerRuntime:
              f"{shlex_join(command)}")
         cmd = ["unshare", "--user", "--map-root-user", "--mount",
                "--", "sh", "-c", inner]
+        # 远程（serve）执行时需捕获输出回传客户端
+        if getattr(self, "capture_output", False):
+            ret = subprocess.run(cmd, capture_output=True, text=True)
+            if ret.stdout:
+                sys.stdout.write(ret.stdout)
+            if ret.stderr:
+                sys.stderr.write(ret.stderr)
+            return ret.returncode
         return subprocess.run(cmd).returncode
 
 

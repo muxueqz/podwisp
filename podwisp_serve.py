@@ -8,6 +8,7 @@
 - 路径前缀 /v1.41（docker CLI 会带版本前缀），同时接受无前缀路径。
 """
 
+import argparse
 import json
 import os
 import re
@@ -75,6 +76,39 @@ class ApiHandler(BaseHTTPRequestHandler):
         except RuntimeError_ as e:
             self._json(500, {"message": str(e)})
 
+    def _cli_route(self):
+        """通用 CLI 远程执行端点：{argv:[...]} -> {rc, stdout, stderr}。
+
+        复用 podwisp.py 的命令表分发，重定向 stdout/stderr 并捕获
+        SystemExit（die() 在线程中退出会杀死 serve 进程）。
+        """
+        import io
+        length = int(self.headers.get("Content-Length", 0))
+        body = json.loads(self.rfile.read(length) or b"{}")
+        argv = body.get("argv", [])
+        if not argv or argv[0] == "serve":
+            self._json(400, {"message": "serve cannot run remotely"})
+            return
+        out, err = io.StringIO(), io.StringIO()
+        old = sys.stdout, sys.stderr
+        sys.stdout, sys.stderr = out, err
+        err_out = ""
+        rc = 1
+        try:
+            import podwisp
+            podwisp.CAPTURE = True  # runtime.exec 捕获子进程输出回传
+            ns = argparse.Namespace(version=False,
+                                    command=argv[0], rest=argv[1:])
+            rc = podwisp.run_handler(ns)
+        except SystemExit as e:
+            rc = e.code if isinstance(e.code, int) else 0
+        except Exception as e:
+            rc, err_out = 1, f"internal error: {e}"
+        finally:
+            sys.stdout, sys.stderr = old
+        self._json(200, {"rc": rc, "stdout": out.getvalue(),
+                         "stderr": err_out or err.getvalue()})
+
     def _route(self):
         path = _strip_version(self.path.split("?")[0])
         for method, rx, handler in self.ROUTES:
@@ -94,6 +128,7 @@ class ApiHandler(BaseHTTPRequestHandler):
          "_container_lifecycle"),
         ("DELETE", re.compile(r"^/containers/([^/]+)$"), "_container_rm"),
         ("GET", re.compile(r"^/images/json$"), "_images_list"),
+        ("POST", re.compile(r"^/podwisp/cli$"), "_cli_route"),
     ]
 
     do_GET = _route

@@ -7,6 +7,7 @@
 import argparse
 import json
 import os
+import socket
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -15,6 +16,9 @@ from lib.runtime import ContainerRuntime, RuntimeError_  # noqa: E402
 from lib.store import RegistryError, Store  # noqa: E402
 
 VERSION = "0.1.0"
+
+# serve 的 /podwisp/cli 远程执行时置位：runtime.exec 捕获子进程输出回传
+CAPTURE = False
 
 DEFAULT_CONFIG = {
     "runtime": "crun",
@@ -438,18 +442,101 @@ def print_command_help(cmd: str):
     print(f"\n{COMMAND_HELP[cmd]}")
 
 
+def resolve_host(args) -> str:
+    """客户端 socket 解析优先级：-H/--host > PODWISP_SOCKET > 本地执行。"""
+    if args.command in ("-H", "--host") and args.rest:
+        return args.rest[0]
+    if args.command.startswith("--host="):
+        return args.command.split("=", 1)[1]
+    return os.environ.get("PODWISP_SOCKET", "")
+
+
+def remote_request(socket_path: str, argv: list):
+    """把命令转发给 serve 的 /podwisp/cli 端点，返回 (rc, stdout, stderr)。"""
+    import http.client
+    import json as _json
+
+    class _UnixConn(http.client.HTTPConnection):
+        def __init__(self, path):
+            super().__init__("localhost")
+            self.unix_path = path
+
+        def connect(self):
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.connect(self.unix_path)
+
+    conn = _UnixConn(socket_path)
+    try:
+        body = _json.dumps({"argv": argv})
+        conn.request("POST", "/podwisp/cli", body=body,
+                     headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        data = _json.loads(resp.read())
+        return data.get("rc", 1), data.get("stdout", ""), data.get("stderr", "")
+    finally:
+        conn.close()
+
+
+def run_handler(args) -> int:
+    """命令分发入口（serve 的 /podwisp/cli 远程执行也复用此函数）。"""
+    cfg = load_config()
+    store = Store(cfg["store_root"])
+    rt = ContainerRuntime(cfg["runtime"], cfg["run_root"], store)
+    rt.capture_output = CAPTURE
+
+    if args.command == "serve":
+        from podwisp_serve import serve
+        socket_path = args.rest[0] if args.rest else default_socket()
+        serve(socket_path, cfg)
+        return 0
+
+    handler = COMMANDS.get(args.command)
+    if handler is None:
+        die(f"unknown command: {args.command}（见 docs/contract.md 支持范围）")
+    try:
+        return handler(rt, store, args)
+    except (RuntimeError_, RegistryError) as e:
+        die(str(e))
+
+
+def default_socket() -> str:
+    """serve 监听 / 客户端连接的默认 socket 路径。"""
+    return "/tmp/ai-tmp/podwisp-20261229/serve.sock"
+
+
+def resolve_host(argv: list):
+    """客户端 socket 解析：-H/--host 显式指定 > PODWISP_SOCKET > 本地执行。
+
+    返回 (host, 剩余 argv)。仅支持作为全局选项置于子命令之前。
+    """
+    if len(argv) >= 2 and argv[0] in ("-H", "--host"):
+        return argv[1], argv[2:]
+    if argv and argv[0].startswith("--host="):
+        return argv[0].split("=", 1)[1], argv[1:]
+    return os.environ.get("PODWISP_SOCKET", ""), argv
+
+
 def main():
-    parser = argparse.ArgumentParser(prog="podwisp", add_help=True)
+    # 客户端模式：-H/--host 需在 argparse 之前拦截（argparse 会拒绝未知选项）
+    remote_host, argv = resolve_host(sys.argv[1:])
+    sys.argv = [sys.argv[0], *argv]
+
+    parser = argparse.ArgumentParser(prog="podwisp", add_help=False,
+                                     description="轻量无守护进程容器引擎，"
+                                                 "兼容 Podman CLI 子集")
+    parser.add_argument("-h", "--help", action="store_true",
+                        help="显示帮助与全部命令")
     parser.add_argument("--version", action="store_true")
     parser.add_argument("command", nargs="?", metavar="命令",
-                        help="podman 风格子命令（无参数时显示概览）")
+                        help="podman 风格子命令（无参数时显示概览；"
+                             "可用 -H/--host 或 PODWISP_SOCKET 走远程）")
     parser.add_argument("rest", nargs=argparse.REMAINDER, metavar="参数...")
     args = parser.parse_args()
 
     if args.version:
         print(f"podwisp version {VERSION}")
         return 0
-    if not args.command:
+    if not args.command or args.help:
         parser.print_help()
         print_overview()
         return 0
@@ -460,17 +547,17 @@ def main():
             print_command_help(args.command)
             return 0
 
-    cfg = load_config()
-    store = Store(cfg["store_root"])
-    rt = ContainerRuntime(cfg["runtime"], cfg["run_root"], store)
+    # 客户端模式：-H/--host 显式指定，或 PODWISP_SOCKET 环境变量；
+    # serve 命令本身始终本地执行
+    if remote_host and args.command != "serve":
+        rc, out, err = remote_request(remote_host,
+                                      [args.command, *args.rest])
+        sys.stdout.write(out)
+        if err:
+            sys.stderr.write(err)
+        return rc
 
-    handler = COMMANDS.get(args.command)
-    if handler is None:
-        die(f"unknown command: {args.command}（见 docs/contract.md 支持范围）")
-    try:
-        return handler(rt, store, args)
-    except (RuntimeError_, RegistryError) as e:
-        die(str(e))
+    return run_handler(args)
 
 
 if __name__ == "__main__":
