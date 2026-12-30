@@ -14,6 +14,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from shlex import join as shlex_join
 
 from lib import net
@@ -142,6 +143,20 @@ class ContainerRuntime:
         env = list(cfg.get("Env") or [])
         env.extend(args.get("env") or [])
         entrypoint = list(cfg.get("Entrypoint") or [])
+        if args.get("entrypoint"):
+            # explicit override: accept both "sh -c" strings and the JSON-ish
+            # list form podman-compose passes ("[sh, -c]")
+            val = args["entrypoint"].strip()
+            if val.startswith("[") and val.endswith("]"):
+                import json as _json
+                try:
+                    entrypoint = _json.loads(val)
+                except _json.JSONDecodeError:
+                    entrypoint = [p.strip().strip("'\"")
+                                  for p in val[1:-1].split(",") if p.strip()]
+            else:
+                import shlex as _shlex
+                entrypoint = _shlex.split(val)
         cmd = list(cfg.get("Cmd") or [])
         if args.get("command"):
             # Override: replace Cmd entirely; entrypoint semantics are kept
@@ -156,6 +171,33 @@ class ContainerRuntime:
                 "options": ["rbind", "rw"] if m.get("rw") else ["rbind", "ro"],
             })
 
+        # Pre-create mount destinations in the overlay upper so that bind
+        # mounts to paths missing in the image rootfs (e.g. file configs)
+        # resolve at runtime
+        upper = os.path.join(bundle, "upper")
+        for m in args.get("mounts") or []:
+            dest = m["destination"].lstrip("/")
+            target = os.path.join(upper, dest)
+            src_is_dir = os.path.isdir(m["source"])
+            try:
+                if src_is_dir:
+                    os.makedirs(target, exist_ok=True)
+                else:
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    if not os.path.exists(target):
+                        open(target, "w").close()
+            except OSError:
+                pass
+
+        # podman/docker default capability set for the root container
+        default_caps = [
+            "CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_FSETID",
+            "CAP_KILL", "CAP_SETGID", "CAP_SETUID", "CAP_SETPCAP",
+            "CAP_NET_BIND_SERVICE", "CAP_NET_RAW", "CAP_SYS_CHROOT",
+            "CAP_MKNOD", "CAP_AUDIT_WRITE", "CAP_SETFCAP",
+        ]
+        cap_lists = {k: default_caps for k in
+                     ("bounding", "effective", "permitted", "ambient")}
         spec = {
             "ociVersion": "1.0.2",
             "process": {
@@ -164,7 +206,7 @@ class ContainerRuntime:
                 "args": (entrypoint + cmd) or ["/bin/sh"],
                 "env": env,
                 "cwd": cfg.get("WorkingDir") or args.get("workdir") or "/",
-                "capabilities": {},
+                "capabilities": cap_lists,
             },
             "root": {"path": "rootfs", "readonly": False},
             "hostname": args.get("hostname") or args["name"],
@@ -190,9 +232,10 @@ class ContainerRuntime:
         if args.get("network") != "host":
             ns = args.get("ns") or {}
             if ns.get("netns"):
+                # userns path is omitted: the container starts inside nsd,
+                # which already IS the target user ns (setns to it = EINVAL)
                 spec["linux"]["namespaces"] += [
                     {"type": "network", "path": ns["netns"]},
-                    {"type": "user", "path": ns["userns"]},
                     {"type": "mount", "path": ns["mntns"]},
                 ]
         with open(os.path.join(bundle, "config.json"), "w") as f:
@@ -217,18 +260,46 @@ class ContainerRuntime:
             net_cfg = user_nets[args["network"]]
             merged = os.path.join(bundle, "rootfs")
             os.makedirs(merged, exist_ok=True)
-            keeper = net.start_keeper(
-                self.run_root, name,
-                {"lower": self.store.image_dir(image_id) + "/rootfs",
-                 "upper": os.path.join(bundle, "upper"),
-                 "work": os.path.join(bundle, "work"),
-                 "merged": merged})
+            state = os.path.join(self.run_root, "netns", name)
+            keeper = None
+            if net_cfg["driver"] in ("netavark", "bridge"):
+                # netavark must run inside the container's user ns (a
+                # host-side setns into a foreign user ns is denied), so the
+                # setup command is chained into the keeper itself
+                nv_cmd = net.netavark_prepare(net_cfg, name,
+                                              args.get("ports", []), state)
+                keeper = net.start_keeper(
+                    self.run_root, name,
+                    {"lower": self.store.image_dir(image_id) + "/rootfs",
+                     "upper": os.path.join(bundle, "upper"),
+                     "work": os.path.join(bundle, "work"),
+                     "merged": merged},
+                    netavark_cmd=nv_cmd)
+                out = os.path.join(state, "netavark-out.json")
+                deadline = time.time() + 5
+                while not os.path.exists(out) and time.time() < deadline:
+                    if keeper["pid"] and not os.path.exists(f"/proc/{keeper['pid']}"):
+                        break
+                    time.sleep(0.1)
+                if not os.path.exists(out):
+                    try:
+                        with open(os.path.join(state, "netavark.log")) as f:
+                            err = f.read().strip()
+                    except OSError:
+                        err = "no output"
+                    raise RuntimeError_(
+                        f"netavark setup failed: {err or 'keeper exited'}")
+            else:
+                keeper = net.start_keeper(
+                    self.run_root, name,
+                    {"lower": self.store.image_dir(image_id) + "/rootfs",
+                     "upper": os.path.join(bundle, "upper"),
+                     "work": os.path.join(bundle, "work"),
+                     "merged": merged})
+                if net_cfg["driver"] == "cni":
+                    net.cni_add(net_cfg, keeper, name, args.get("ports", []))
             args["ns"] = keeper
             args["net_driver"] = net_cfg["driver"]
-            if net_cfg["driver"] == "cni":
-                net.cni_add(net_cfg, keeper, name, args.get("ports", []))
-            else:
-                net.netavark_setup(net_cfg, keeper, name, args.get("ports", []))
         elif self.overlay_ok and args.get("network", "host") == "host":
             # host network: the overlay is mounted at startup inside the
             # unshare user+mount ns
@@ -268,6 +339,9 @@ class ContainerRuntime:
             "net_driver": args.get("net_driver"),
             "ports": args.get("ports", []),
             "mounts": args.get("mounts", []),
+            "labels": args.get("labels", {}),
+            "created_at": time.time(),
+            "command": args.get("command", []),
             "keeper": args.get("ns"),
         }
         os.makedirs(bundle, exist_ok=True)
@@ -289,45 +363,48 @@ class ContainerRuntime:
         return ret
 
     def start(self, name: str):
-        """Start the container. Non-host networks attach pasta first, then a
-        plain crun run (ns declared via config)."""
+        """Start the container. Everything runs inside nsd (the shared user
+        ns): joining keeper netns from the host is denied, and the full uid
+        map lets images chown to non-root users (redis uid 999)."""
+        import shlex as _shlex
+        import time
         ctrs = self._load_containers()
         meta = ctrs.get(name)
         if not meta:
             raise RuntimeError_(f"no such container: {name}")
         bundle = os.path.join(self.bundles, name)
-        if meta["status"] == "created" and meta.get("detach"):
-            if meta.get("keeper") and meta["network"] != "host" and not meta.get("net_driver"):
-                # non-host network: the keeper has the overlay mounted and owns
-                # the netns; attach pasta
-                net.pasta_attach(meta["keeper"]["netns"], meta["keeper"]["userns"],
-                                 meta.get("ports", []),
-                                 log_path=os.path.join(self.run_root, "netns", name, "pasta.log"))
-                cmd = self._crun_cmd("run", "--detach", "--bundle", bundle, name)
-                # detached children inherit these fds: never a pipe, or
-                # subprocess.run would wait for their EOF (hang)
-                ret = subprocess.run(cmd, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL)
-            else:
-                # host network: pasta must live as long as the container, so
-                # crun stays in the foreground and Popen backgrounds the chain
-                cmd = self._start_cmd(name, detach=False)
-                err_log = open(os.path.join(self.run_root, f"start-{name}.log"), "w")
-                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                                        stderr=err_log, start_new_session=True)
-                import time
-                time.sleep(0.5)
-                if proc.poll() is not None:
-                    err_log.close()
-                    raise RuntimeError_(f"start {name}: exited rc={proc.returncode}, "
-                                        f"see start-{name}.log")
-                err_log.close()
-                # Note: the container's mount ns is deliberately NOT patched
-                # into the config — the host side has no CAP_SYS_ADMIN over it
-                # and crun exec's setns would fail; exec() rebuilds the same
-                # unshare+overlay mount view instead
+        state = os.path.join(self.run_root, "netns", name)
+        os.makedirs(state, exist_ok=True)
+        script_lines = []
+        keeper = meta.get("keeper")
+        if keeper and meta["network"] != "host":
+            # the keeper's overlay is already mounted; join its netns
+            if meta.get("net_driver") == "pasta":
+                script_lines.append(_shlex.join(
+                    ["pasta", "--netns", keeper["netns"], "--no-pidns",
+                     "--config-net", *net.parse_ports(meta.get("ports", []))]))
         else:
-            self._crun("start", "--bundle", bundle, name)
+            # host network: mount the overlay inside nsd before crun
+            script_lines.append(
+                f"mount -t overlay overlay -o "
+                f"lowerdir={self.store.image_dir(meta['image'])}/rootfs,"
+                f"upperdir={bundle}/upper,workdir={bundle}/work,userxattr "
+                f"{bundle}/rootfs || exit 1")
+        crun_cmd = self._crun_cmd("run", "--detach", "--bundle", bundle, name)
+        script_lines.append(_shlex.join(crun_cmd))
+        script_path = os.path.join(state, "start.sh")
+        with open(script_path, "w") as f:
+            f.write("\n".join(script_lines) + "\n")
+        log = os.path.join(self.run_root, f"start-{name}.log")
+        net.run_in_nsd(self.run_root, script_path, log)
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            st = self.status(name)
+            if st in ("running", "stopped"):
+                break
+            time.sleep(0.2)
+        if st not in ("running", "stopped"):
+            raise RuntimeError_(f"start {name}: not running, see {log}")
         meta["status"] = "running"
         ctrs[name] = meta
         self._save_containers(ctrs)

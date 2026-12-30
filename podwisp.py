@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 import socket
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -79,6 +80,7 @@ def parse_run_args(argv: list) -> dict:
         "detach": False, "rm": False, "name": None, "network": "host",
         "env": [], "mounts": [], "command": [], "workdir": None,
         "image_ref": None, "hostname": None, "pod": None, "ports": [],
+        "labels": {},
     }
     i = 0
     while i < len(argv):
@@ -90,18 +92,38 @@ def parse_run_args(argv: list) -> dict:
         elif a in ("--name",):
             i += 1
             args["name"] = argv[i]
+        elif a.startswith("--name="):
+            args["name"] = a.split("=", 1)[1]
         elif a in ("--network", "--net"):
             i += 1
-            args["network"] = argv[i]
+            # podman network mode may carry options: "<net>:alias=x" → net
+            args["network"] = argv[i].split(":")[0]
         elif a == "--network=host" or a == "--net=host":
             args["network"] = "host"
         elif a.startswith("--network=") or a.startswith("--net="):
-            args["network"] = a.split("=", 1)[1]
+            args["network"] = a.split("=", 1)[1].split(":")[0]
+        elif a in ("--entrypoint",) and args["image_ref"] is None:
+            i += 1
+            args["entrypoint"] = argv[i]
+        elif a.startswith("--entrypoint=") and args["image_ref"] is None:
+            args["entrypoint"] = a.split("=", 1)[1]
+        elif a in ("--label",) and args["image_ref"] is None:
+            i += 1
+            k, _, v = argv[i].partition("=")
+            args["labels"][k] = v
+        elif a.startswith("--label=") and args["image_ref"] is None:
+            k, _, v = a.split("=", 1)[1].partition("=")
+            args["labels"][k] = v
         elif a in ("-e", "--env"):
             i += 1
             args["env"].append(argv[i])
         elif a.startswith("--env="):
             args["env"].append(a.split("=", 1)[1])
+        elif a == "--mount" and args["image_ref"] is None:
+            i += 1
+            args["mounts"].append(parse_mount_string(argv[i]))
+        elif a.startswith("--mount=") and args["image_ref"] is None:
+            args["mounts"].append(parse_mount_string(a.split("=", 1)[1]))
         elif a in ("-v", "--volume"):
             i += 1
             args["mounts"].append(parse_mount(argv[i]))
@@ -132,7 +154,9 @@ def parse_run_args(argv: list) -> dict:
             # any); after the image, short flags belong to the container
             # command (e.g. sh's -c)
             if args["image_ref"] is None:
-                if a in ("--entrypoint", "--user", "--memory", "--cpus"):
+                if a in ("--entrypoint", "--user", "--memory", "--cpus",
+                         "--restart", "--stop-signal", "--stop-timeout",
+                         "--health-cmd", "--health-interval", "--label-file"):
                     i += 1
             else:
                 args["command"].append(a)
@@ -150,6 +174,25 @@ def parse_run_args(argv: list) -> dict:
         base = re.split("[/:]", args["image_ref"])[-1] or "podwisp"
         args["name"] = f"{base}-{os.getpid()}"
     return args
+
+
+def parse_mount_string(mount_str: str) -> dict:
+    """Parse --mount type=volume|bind,source=...,destination=...,readonly style."""
+    fields = {}
+    for part in mount_str.split(","):
+        k, _, v = part.partition("=")
+        fields[k.strip()] = v.strip()
+    mtype = fields.get("type", "volume")
+    dst = fields.get("destination") or fields.get("target") or fields.get("dst")
+    if not dst:
+        raise ValueError(f"bad mount: {mount_str} (missing destination)")
+    if mtype == "volume":
+        src = fields.get("source") or fields.get("src")
+        return {"source": src, "destination": dst,
+                "rw": "readonly" not in fields, "volume": src}
+    src = fields.get("source") or fields.get("src") or ""
+    return {"source": os.path.abspath(os.path.expanduser(src)), "destination": dst,
+            "rw": "readonly" not in fields}
 
 
 def parse_mount(mount_str: str) -> dict:
@@ -207,11 +250,81 @@ def cmd_run(rt: ContainerRuntime, store: Store, args, create_only=False):
 
 
 def cmd_ps(rt: ContainerRuntime, store: Store, args):
+    rest = args.rest
+    fmt = None
+    filters = {}
+    all_ = False
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a.startswith("--format="):
+            fmt = a.split("=", 1)[1]
+        elif a in ("-f", "--format"):
+            i += 1
+            fmt = rest[i]
+        elif a.startswith("--filter"):
+            if "=" in a:
+                val = a.split("=", 1)[1]
+            else:
+                i += 1
+                val = rest[i]
+            k, _, v = val.partition("=")
+            if k == "label":
+                filters[v.partition("=")[0]] = v.partition("=")[2]
+        elif a in ("-a", "--all"):
+            all_ = True
+        elif a in ("-q", "--quiet"):
+            fmt = "{{.ID}}" if fmt is None else fmt
+        elif a.startswith("-") and a != "--":
+            die_usage("ps", f"Unknown option: {a}")
+        i += 1
+
     ctrs = rt.list()
-    print(f"{'NAME':<40}{'IMAGE':<20}{'STATUS':<12}")
+    rows = []
     for name, meta in ctrs.items():
         status = rt.status(name) if meta["status"] == "running" else meta["status"]
-        print(f"{name:<40}{(meta.get('image_ref') or meta['image'])[:19]:<20}{status:<12}")
+        labels = meta.get("labels") or {}
+        if any(labels.get(k) != v for k, v in filters.items()):
+            continue
+        if not all_ and status != "running":
+            continue
+        command = meta.get("command") or []
+        created = rel_time(meta["created_at"]) if meta.get("created_at") else "-"
+        ports = " ".join(meta.get("ports") or []) or "-"
+        rows.append({
+            "Id": name,
+            "Names": [name],
+            "Image": meta.get("image_ref") or meta["image"],
+            "Command": (" ".join(command)[:40] or "-") if command else "-",
+            "CreatedAt": created,
+            "State": status,
+            "Status": (f"Up {created}" if created != "-" else "Up")
+                      if status == "running" else status,
+            "Exited": status not in ("running", "created"),
+            "Ports": ports,
+            "Labels": labels,
+        })
+    if fmt == "json":
+        print(json.dumps(rows))
+        return
+    if fmt:
+        import re
+        def field(m):
+            key = m.group(1).lstrip(".")
+            for r in rows:
+                v = r.get(key if key != "ID" else "Id", "")
+                return v if not isinstance(v, list) else v[0]
+            return ""
+        out = []
+        for r in rows:
+            out.append(re.sub(r"\{\{(.*?)\}\}", field, fmt))
+        print("\n".join(out))
+        return
+    print(f"{'CONTAINER ID':<42}{'IMAGE':<24}{'COMMAND':<42}"
+          f"{'CREATED':<20}{'STATUS':<24}{'PORTS':<20}{'NAMES'}")
+    for r in rows:
+        print(f"{r['Names'][0]:<42}{r['Image'][:23]:<24}{r['Command'][:41]:<42}"
+              f"{r['CreatedAt']:<20}{r['Status']:<24}{r['Ports']:<20}{r['Names'][0]}")
 
 
 def cmd_inspect(rt: ContainerRuntime, store: Store, args):
@@ -234,6 +347,8 @@ def cmd_inspect(rt: ContainerRuntime, store: Store, args):
                 typ = rest[i]
         elif a.startswith("--type="):
             typ = a.split("=", 1)[1]
+        elif a.startswith("-") and a != "--":
+            die_usage("inspect", f"Unknown option: {a}")
         else:
             names.append(a)
         i += 1
@@ -270,35 +385,139 @@ def cmd_inspect(rt: ContainerRuntime, store: Store, args):
 
 
 def cmd_rm(rt: ContainerRuntime, store: Store, args):
-    for name in args.rest:
-        if getattr(args, "force", False):
-            rt.stop(name)
+    rest = args.rest
+    force = False
+    names = []
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("-f", "--force"):
+            force = True
+        elif a in ("-t", "--time"):
+            i += 1
+        elif a.startswith("-") and a != "--":
+            die_usage("rm", f"Unknown option: {a}")
+        else:
+            names.append(a)
+        i += 1
+    for name in names:
+        if force:
+            try:
+                rt.stop(name)
+            except Exception:
+                pass
         rt.delete(name)
     return 0
 
 
 def cmd_stop(rt: ContainerRuntime, store: Store, args):
-    for name in args.rest:
+    rest = args.rest
+    names = []
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("-t", "--time"):
+            i += 1
+        elif a.startswith("--time="):
+            pass
+        elif a.startswith("-") and a != "--":
+            die_usage("stop", f"Unknown option: {a}")
+        else:
+            names.append(a)
+        i += 1
+    for name in names:
         rt.stop(name)
         print(name)
 
 
 def cmd_wait(rt: ContainerRuntime, store: Store, args):
     import time
-    names = [a for a in args.rest if not a.startswith("--")]
+    rest = args.rest
+    names = []
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("-c", "--condition"):
+            i += 1
+        elif a.startswith("--condition="):
+            pass
+        elif a.startswith("-") and a != "--":
+            die_usage("wait", f"Unknown option: {a}")
+        else:
+            names.append(a)
+        i += 1
     for name in names:
         while rt.status(name) == "running":
             time.sleep(0.5)
         print(name)
 
 
+def rel_time(ts: float) -> str:
+    """podman-style relative time: '2 hours ago'."""
+    import time
+    delta = max(0, int(time.time() - ts))
+    for unit, secs in (("second", 1), ("minute", 60), ("hour", 60 * 60),
+                       ("day", 24 * 60 * 60), ("week", 7 * 24 * 60 * 60),
+                       ("month", 30 * 24 * 60 * 60), ("year", 365 * 24 * 60 * 60)):
+        if delta < secs * 2 or unit == "year":
+            n = max(1, delta // secs)
+            return f"{n} {unit}{'s' if n != 1 else ''} ago"
+
+
 def cmd_images(rt: ContainerRuntime, store: Store, args):
-    refs_dir = store.refs
-    print(f"{'REPOSITORY:TAG':<50}{'IMAGE ID':<20}")
-    for fn in sorted(os.listdir(refs_dir)):
-        with open(os.path.join(refs_dir, fn)) as f:
-            img_id = f.read().strip()
-        print(f"{fn.replace('_', '/'):<50}{img_id.replace('sha256:', '')[:19]:<20}")
+    rest = args.rest
+    fmt = None
+    quiet = False
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a.startswith("--format="):
+            fmt = a.split("=", 1)[1]
+        elif a in ("--format",):
+            i += 1
+            fmt = rest[i]
+        elif a in ("-q", "--quiet"):
+            quiet = True
+        elif a.startswith("-") and a != "--":
+            die_usage("images", f"Unknown option: {a}")
+        i += 1
+    rows = []
+    for fn in sorted(os.listdir(store.refs)):
+        with open(os.path.join(store.refs, fn)) as f:
+            img_id = f.read().strip().replace("sha256:", "")
+        repo, _, tag = fn.rpartition(":")
+        img_dir = os.path.join(store.images, ("sha256:" + img_id).replace(":", "_"))
+        try:
+            created = rel_time(os.stat(os.path.join(img_dir, "rootfs")).st_mtime)
+        except OSError:
+            created = "-"
+        try:
+            size = subprocess.run(["du", "-sh", img_dir], capture_output=True,
+                                  text=True).stdout.split()[0]
+        except (OSError, IndexError):
+            size = "-"
+        rows.append({"Repository": repo, "Tag": tag, "ID": img_id[:12],
+                     "Created": created, "Size": size, "IDFull": img_id})
+    if quiet:
+        for r in rows:
+            print(r["IDFull"])
+        return 0
+    if fmt == "json":
+        print(json.dumps([{k: r[k] for k in
+                           ("IDFull", "Repository", "Tag", "Created", "Size")}
+                          for r in rows]))
+        return 0
+    if fmt:
+        import re
+        def field(m):
+            key = m.group(1).lstrip(".")
+            return next((r.get(key, "") for r in rows), "")
+        print("\n".join(re.sub(r"\{\{(.*?)\}\}", field, fmt) for r in rows))
+        return 0
+    print(f"{'REPOSITORY':<40}{'TAG':<12}{'IMAGE ID':<20}{'CREATED':<20}{'SIZE'}")
+    for r in rows:
+        print(f"{r['Repository']:<40}{r['Tag']:<12}{r['ID']:<20}"
+              f"{r['Created']:<20}{r['Size']}")
 
 
 def die(msg, code=1):
@@ -306,25 +525,110 @@ def die(msg, code=1):
     sys.exit(code)
 
 
+def print_group_help(cmd):
+    """Bare group command (podman network / volume / ...): show help, exit 0."""
+    print(COMMAND_HELP[cmd])
+    print(f"\nUsage: podwisp {COMMAND_USAGE[cmd]}")
+    print("\nAvailable Commands:")
+    for sub in GROUP_SUBCOMMANDS.get(cmd, []):
+        print(f"  {sub}")
+    print(f"\nRun 'podwisp {cmd} <command> --help' for per-command details.")
+
+
+def group_sub(args) -> str:
+    """Validate a group command's subcommand; bare -> help (exit 0),
+    unknown -> usage error (exit 125), like podman."""
+    rest = args.rest or []
+    if not rest or rest[0] in ("-h", "--help"):
+        print_group_help(args.command)
+        sys.exit(0)
+    sub = rest[0]
+    if sub.startswith("-"):
+        die_usage(args.command, f"Unknown option: {sub}")
+    if sub not in GROUP_SUBCOMMANDS.get(args.command, []):
+        die_usage(args.command, f"Unknown command: {sub}")
+    return sub
+
+
+def die(msg, code=1):
+    print(f"podwisp: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def die_usage(cmd, msg):
+    """CLI errors mirror podman: usage to stderr, exit 125."""
+    print(f"podwisp: {msg}", file=sys.stderr)
+    print(f"Usage: podwisp {COMMAND_USAGE.get(cmd, cmd)}", file=sys.stderr)
+    print(f"See 'podwisp {cmd} --help' for details.", file=sys.stderr)
+    sys.exit(125)
+
+
 def cmd_start(rt: ContainerRuntime, store: Store, args):
-    for name in args.rest:
+    rest = args.rest
+    names = []
+    for a in rest:
+        if a in ("-a", "--attach"):
+            continue
+        if a.startswith("-") and a != "--":
+            die_usage("start", f"Unknown option: {a}")
+        names.append(a)
+    for name in names:
         rt.start(name)
         print(name)
     return 0
 
 
 def cmd_kill(rt: ContainerRuntime, store: Store, args):
-    for name in args.rest:
-        rt.stop(name)
+    rest = args.rest
+    names = []
+    sig = "TERM"
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("-s", "--signal"):
+            i += 1
+            sig = rest[i]
+        elif a.startswith("--signal="):
+            sig = a.split("=", 1)[1]
+        elif a.startswith("-") and a != "--":
+            die_usage("kill", f"Unknown option: {a}")
+        else:
+            names.append(a)
+        i += 1
+    for name in names:
+        rt.stop(name, sig)
     return 0
 
 
 def cmd_exec(rt: ContainerRuntime, store: Store, args):
     rest = args.rest
+    env = []
+    workdir = None
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("-e", "--env"):
+            i += 1
+            env.append(rest[i])
+        elif a.startswith("--env="):
+            env.append(a.split("=", 1)[1])
+        elif a in ("-w", "--workdir"):
+            i += 1
+            workdir = rest[i]
+        elif a.startswith("--workdir="):
+            workdir = a.split("=", 1)[1]
+        elif a in ("-it", "-ti", "-i", "-t", "-d", "--interactive", "--tty"):
+            pass
+        elif a.startswith("-") and a != "--":
+            die_usage("exec", f"Unknown option: {a}")
+        else:
+            break
+        i += 1
+    rest = rest[i:]
     if not rest:
-        die("exec: container required")
+        die_usage("exec", "container required")
     name, command = rest[0], rest[1:]
-    return rt.exec(name, command)
+    return rt.exec(name, command, env=env or None, workdir=workdir)
 
 
 def cmd_version(rt: ContainerRuntime, store: Store, args):
@@ -334,33 +638,54 @@ def cmd_version(rt: ContainerRuntime, store: Store, args):
 
 # pod/network/volume subcommands probed by podman-compose: accepted and ignored
 def cmd_passthrough(rt: ContainerRuntime, store: Store, args):
-    if args.rest and args.rest[0] in ("exists", "inspect"):
+    sub = group_sub(args)  # bare -> help; unknown -> 125
+    if sub in ("exists", "inspect"):
         # exists/inspect semantics: non-zero when the target is absent
         target = args.rest[1] if len(args.rest) > 1 else ""
         known = target in rt.list()
         return 0 if (known or args.command in ("network", "volume", "pod", "secret")) else 1
-    return 0
+    return 0  # other pod subcommands: accepted and ignored
 
 
 def cmd_network(rt: ContainerRuntime, store: Store, args):
     """Real network management: create/ls/rm/inspect (user-defined networks)."""
     from lib import net
     from lib.net import NetworkError
+    sub = group_sub(args)
     rest = args.rest or []
-    sub = rest[0] if rest else "ls"
     try:
         if sub == "create":
-            if len(rest) < 2:
+            # tolerate podman-style flags: network create [--label K=V]...
+            # [--driver d] [--opt k=v] [--subnet CIDR] <name>
+            pos, skip_next = [], False
+            for a in rest[1:]:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if a in ("--label", "--driver", "--opt"):
+                    skip_next = True
+                    continue
+                if a.startswith(("--label=", "--driver=", "--opt=", "--internal",
+                                 "--ipv6", "--disable-dns", "--ipam-driver=")):
+                    continue
+                if a == "--internal" or a.startswith("-"):
+                    skip_next = a not in ("--internal",)
+                    continue
+                pos.append(a)
+            if not pos:
                 die("network create: name required")
-            name = rest[1]
+            name = pos[-1]
             subnet = None
             if "--subnet" in rest:
                 subnet = rest[rest.index("--subnet") + 1]
             cfg = net.create_network(rt.run_root, name, subnet)
             print(cfg["name"])
         elif sub in ("ls", "list"):
-            for n, c in net.load_networks(rt.run_root).items():
-                print(f"{n:<20} {c['subnet']:<18} {c['driver']}")
+            nets = net.load_networks(rt.run_root)
+            print(f"{'NETWORK ID':<14}{'NAME':<32}{'DRIVER':<12}{'SUBNET'}")
+            for n, c in nets.items():
+                print(f"{abs(hash(n)) % 10**12:<14}{n:<32}{c['driver']:<12}"
+                      f"{c['subnet']}")
         elif sub == "rm":
             if len(rest) < 2:
                 die("network rm: name required")
@@ -386,7 +711,7 @@ def cmd_network(rt: ContainerRuntime, store: Store, args):
 def cmd_build(rt: ContainerRuntime, store: Store, args):
     from lib.build import PythonBuilder, BuildError
     rest = args.rest
-    tag, dockerfile, context = None, None, None
+    tag, dockerfile, context, target = None, None, None, None
     i = 0
     while i < len(rest):
         a = rest[i]
@@ -400,6 +725,13 @@ def cmd_build(rt: ContainerRuntime, store: Store, args):
             dockerfile = rest[i]
         elif a.startswith("--file="):
             dockerfile = a.split("=", 1)[1]
+        elif a == "--target" or a.startswith("--target="):
+            # multi-stage target: build only the requested stage
+            if a == "--target":
+                i += 1
+                target = rest[i]
+            else:
+                target = a.split("=", 1)[1]
         elif context is None and not a.startswith("-"):
             context = a
         i += 1
@@ -408,7 +740,7 @@ def cmd_build(rt: ContainerRuntime, store: Store, args):
     dockerfile = dockerfile or os.path.join(context, "Dockerfile")
     builder = PythonBuilder(rt, store)
     try:
-        img_id = builder.build(context, dockerfile, tag)
+        img_id = builder.build(context, dockerfile, tag, target=target)
         print(img_id)
         if tag:
             print(f"Successfully tagged {tag}")
@@ -427,15 +759,31 @@ def cmd_serve(rt: ContainerRuntime, store: Store, args):
 def cmd_volume(rt: ContainerRuntime, store: Store, args):
     """Real volume management: create/ls/rm/inspect (named volumes)."""
     import shutil
+    sub = group_sub(args)
     rest = args.rest or []
-    sub = rest[0] if rest else "ls"
     if sub == "create":
-        if len(rest) < 2:
+        # tolerate podman-style flags: volume create [--label K=V]... [--driver d] <name>
+        names = []
+        skip_next = False
+        for a in rest[1:]:
+            if skip_next:
+                skip_next = False
+                continue
+            if a in ("--label", "--driver", "--opt"):
+                skip_next = True
+                continue
+            if a.startswith("--label=") or a.startswith("--driver=") or a.startswith("--opt="):
+                continue
+            if a.startswith("-"):
+                continue
+            names.append(a)
+        if not names:
             die("volume create: name required")
-        print(store.volume_create(rest[1]))
+        print(store.volume_create(names[-1]))
     elif sub in ("ls", "list"):
+        print(f"{'DRIVER':<10}{'VOLUME NAME'}")
         for v in store.volume_ls():
-            print(f"{v:<20} {store.volume_path(v)}")
+            print(f"{'local':<10}{v}")
     elif sub == "rm":
         if len(rest) < 2:
             die("volume rm: name required")
@@ -509,27 +857,35 @@ COMMAND_HELP = {
 }
 
 # Usage templates for each command (the "rest" arguments)
+GROUP_SUBCOMMANDS = {
+    "network": ["create", "exists", "inspect", "ls", "rm"],
+    "volume": ["create", "exists", "inspect", "ls", "rm"],
+    "pod": ["create", "exists", "inspect", "kill", "ps", "rm", "start", "stop"],
+    "secret": ["create", "inspect", "ls", "rm"],
+}
 COMMAND_USAGE = {
     "pull": "pull <image-ref>...",
     "run": "run [-d] [--rm] [--name N] [--network=host|pasta|none] [-v host:ctr[:ro]] "
-           "[-e K=V] [-w dir] [-p host:ctr] <image> [command...]",
+           "[-e K=V] [-w dir] [-p host:ctr] [--label K=V] [--mount ...] "
+           "[--entrypoint CMD] <image> [command...]",
     "create": "create [same options as run] <image>",
-    "start": "start <container>...",
-    "stop": "stop <container>...",
-    "rm": "rm <container>...",
-    "kill": "kill <container>...",
-    "exec": "exec <container> <command> [args...]",
-    "ps": "ps",
+    "start": "start [-a|--attach] <container>...",
+    "stop": "stop [-t|--time SECONDS] <container>...",
+    "rm": "rm [-f|--force] [-t|--time SECONDS] <container>...",
+    "kill": "kill [-s|--signal SIG] <container>...",
+    "exec": "exec [-e K=V] [-w dir] [-it] <container> <command> [args...]",
+    "ps": "ps [-a|--all] [-q|--quiet] [--filter label=K=V] "
+          "[--format json|{{.Names}}]",
     "inspect": "inspect [--format={{.State.Status}}] <name>...",
-    "wait": "wait <container>...",
-    "images": "images",
-    "build": "build [-t tag] [-f Dockerfile path] <context dir>",
-    "serve": "serve [socket path] (default /tmp/ai-tmp/podwisp-*/serve.sock)",
+    "wait": "wait [-c|--condition COND] <container>...",
+    "images": "images [-q|--quiet] [--format json|{{.Repository}}]",
+    "build": "build [-t tag] [-f Dockerfile path] [--target stage] <context dir>",
+    "serve": "serve [socket path] (default /tmp/podwisp.sock)",
     "version": "version",
-    "pod": "pod [create|exists ...] (ignored)",
-    "network": "network [create|ls|rm|inspect] [name] [--subnet CIDR]",
-    "volume": "volume [create|ls|rm|inspect] [name]",
-    "secret": "secret ... (ignored)",
+    "pod": "pod [create|exists|inspect|kill|ps|rm|start|stop] (ignored)",
+    "network": "network [create|exists|inspect|ls|rm] [name] [--subnet CIDR]",
+    "volume": "volume [create|exists|inspect|ls|rm] [name]",
+    "secret": "secret [create|inspect|ls|rm] (ignored)",
 }
 # serve is a long-running command, handled directly in main (not via the table)
 

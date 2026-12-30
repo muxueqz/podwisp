@@ -51,31 +51,183 @@ def parse_ports(port_args) -> list:
     return pasta_args
 
 
-def start_keeper(run_root: str, name: str, ovl_opts: dict) -> dict:
-    """Start a netns keeper: holds user+mount+net namespaces and mounts the
-    overlay.
+def _subuid_range(conf_path: str, uid: int):
+    """Return the subuid/subgid range start for the invoking user, or None."""
+    import pwd
+    try:
+        user = pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return None
+    try:
+        with open(conf_path) as f:
+            for line in f:
+                parts = line.split(":")
+                if len(parts) >= 3 and parts[0] == user:
+                    return int(parts[1])
+    except OSError:
+        pass
+    return None
 
-    Returns {"pid": int, "netns": path, "userns": path, "mntns": path}.
-    The container (crun) joins via config.json ns paths; keeper exit tears
-    the environment down.
+
+def _nsd_state(run_root: str) -> str:
+    return os.path.join(run_root, "nsd")
+
+
+def start_nsd(run_root: str) -> dict:
+    """Start (or reuse) the per-run_root namespace daemon.
+
+    nsd holds ONE user+mount namespace shared by everything that must
+    cooperate: netns keepers, crun container starts and netavark/pasta
+    wiring. Joining a foreign user ns from the host is impossible without
+    privileges (setns: Permission denied), so nsd executes those pieces via
+    a fifo command channel instead — the podman rootless model, where all
+    containers share a single user namespace.
+
+    The full uid range is mapped (--map-users=auto) so processes inside can
+    chown to any container user (e.g. redis uid 999); falls back to
+    --map-root-user on older util-linux.
     """
+    import time
+    state = _nsd_state(run_root)
+    os.makedirs(state, exist_ok=True)
+    pid_file = os.path.join(state, "pid")
+    fifo = os.path.join(state, "cmd.fifo")
+    if os.path.exists(pid_file):
+        try:
+            with open(pid_file) as f:
+                pid = int(f.read().strip())
+            os.kill(pid, 0)
+            return {"pid": pid, "fifo": fifo}
+        except (OSError, ValueError):
+            pass
+    if os.path.exists(fifo):
+        os.unlink(fifo)
+    os.mkfifo(fifo)
+    sh_path = os.path.join(state, "nsd.sh")
+    ready_file = os.path.join(state, "ready")
+    with open(sh_path, "w") as f:
+        # grep reads the content: /proc files stat as size 0, so [ -s ] lies
+        f.write("until grep -q . /proc/self/uid_map; do sleep 0.1; done\n"
+                f"exec 3<> {fifo}\n"
+                f"echo ready > {ready_file}\n"
+                "while read -r line <&3; do\n"
+                "    eval \"$line\" &\n"
+                "done\n")
+    try:
+        os.unlink(ready_file)
+    except OSError:
+        pass
+    import time
+    proc = subprocess.Popen(
+        ["unshare", "--user", "--mount", "sh", sh_path],
+        stdout=DEVNULL, stderr=DEVNULL, start_new_session=True)
+    pid = proc.pid  # unshare execs the shell: same pid, inside the new userns
+    uid = os.getuid()
+    subuid = _subuid_range("/etc/subuid", uid)
+    subgid = _subuid_range("/etc/subgid", uid)
+    for helper, map_file, sub_start in (("newuidmap", "uid_map", subuid),
+                                        ("newgidmap", "gid_map", subgid)):
+        setgroups = "/proc/%d/setgroups" % pid
+        try:
+            with open(setgroups, "w") as f:
+                f.write("deny\n")
+        except OSError:
+            pass
+        if sub_start is not None:
+            subprocess.run([helper, str(pid), "0", str(uid), "1",
+                            "1", str(sub_start), "65536"], check=False)
+        else:
+            subprocess.run([helper, str(pid), "0", str(uid), "1"], check=False)
+        # wait until the map lands
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                with open(f"/proc/{pid}/{map_file}") as f:
+                    if f.read().strip():
+                        break
+            except OSError:
+                pass
+            time.sleep(0.1)
+    # nsd serves commands only after it holds the fifo open (exec 3<>);
+    # without this handshake, early fifo writes would be lost with the
+    # pipe buffer when no reader fd exists
+    deadline = time.time() + 5
+    while time.time() < deadline and not os.path.exists(ready_file):
+        time.sleep(0.1)
+    with open(pid_file, "w") as f:
+        f.write(str(pid))
+    return {"pid": pid, "fifo": fifo}
+
+
+def run_in_nsd(run_root: str, script_path: str, log_path: str):
+    """Execute a script file inside nsd's namespaces (fire and forget)."""
+    nsd = start_nsd(run_root)
+    # O_RDWR: a fifo opened for write alone blocks until a reader appears;
+    # read-write never blocks and rides the pipe buffer
+    fd = os.open(nsd["fifo"], os.O_RDWR)
+    try:
+        os.write(fd, f"sh {script_path} > {log_path} 2>&1 &\n".encode())
+    finally:
+        os.close(fd)
+
+
+def start_keeper(run_root: str, name: str, ovl_opts: dict,
+                 netavark_cmd: str = None) -> dict:
+    """Start a netns keeper inside nsd: mounts the overlay and (netavark
+    mode) creates the container netns as a child, then wires it.
+
+    Returns {"pid", "netns", "userns", "mntns", "state", "merged"}.
+    """
+    import time
     state = os.path.join(run_root, "netns", name)
     os.makedirs(state, exist_ok=True)
-    inner = (f"mount -t overlay overlay -o "
-             f"lowerdir={ovl_opts['lower']},upperdir={ovl_opts['upper']},"
-             f"workdir={ovl_opts['work']},userxattr {ovl_opts['merged']} "
-             f"&& exec sleep infinity")
-    log = open(os.path.join(state, "keeper.log"), "w")
-    proc = subprocess.Popen(_KEEPER_UNSHARE + ["sh", "-c", inner],
-                            stdout=DEVNULL, stderr=log,
-                            start_new_session=True)
-    log.close()
-    netns = f"/proc/{proc.pid}/ns/net"
+    nsd = start_nsd(run_root)
+    # stale pid/result files from a previous container of the same name
+    for stale in ("netns.pid", "netavark-out.json", "netavark.log"):
+        try:
+            os.unlink(os.path.join(state, stale))
+        except OSError:
+            pass
+    mount_cmd = (f"mount -t overlay overlay -o "
+                 f"lowerdir={ovl_opts['lower']},upperdir={ovl_opts['upper']},"
+                 f"workdir={ovl_opts['work']},userxattr {ovl_opts['merged']}")
+    if netavark_cmd:
+        script = (
+            f"{mount_cmd} || exit 1\n"
+            f"unshare --net -- sleep infinity &\n"
+            f"CPID=$!\n"
+            f"echo $CPID > {state}/netns.pid\n"
+            f"{netavark_cmd}\n"
+            f"wait $CPID 2>/dev/null\n"
+            f"exec sleep infinity\n"
+        )
+    else:
+        script = f"{mount_cmd}\nexec sleep infinity\n"
+    script_path = os.path.join(state, "keeper.sh")
+    with open(script_path, "w") as f:
+        f.write(script)
+    run_in_nsd(run_root, script_path, os.path.join(state, "keeper.out"))
+    netns = f"/proc/{nsd['pid']}/ns/net"
+    if netavark_cmd:
+        # netns comes from the child created inside nsd; poll for it
+        pid_file = os.path.join(state, "netns.pid")
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                with open(pid_file) as f:
+                    cpid = f.read().strip()
+                if cpid:
+                    netns = f"/proc/{cpid}/ns/net"
+                    break
+            except OSError:
+                pass
+            time.sleep(0.1)
     return {
-        "pid": proc.pid,
+        "pid": nsd["pid"],
         "netns": netns,
-        "userns": f"/proc/{proc.pid}/ns/user",
-        "mntns": f"/proc/{proc.pid}/ns/mnt",
+        "userns": f"/proc/{nsd['pid']}/ns/user",
+        "mntns": f"/proc/{nsd['pid']}/ns/mnt",
+        "state": state,
         "merged": ovl_opts["merged"],
     }
 
@@ -199,8 +351,26 @@ def create_network(run_root: str, name: str, subnet: str = None,
     return cfg
 
 
+# Distribution packages may install outside PATH (e.g. /usr/lib/podman)
+_BIN_DIRS = ["/usr/lib/podman", "/usr/libexec/podman", "/usr/local/libexec/podman"]
+
+
+def _bin(binary: str) -> str:
+    """Resolve a helper binary from PATH or known podman lib dirs."""
+    found = shutil.which(binary)
+    if found:
+        return found
+    for d in _BIN_DIRS:
+        p = os.path.join(d, binary)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return binary
+
+
 def _ensure_binary(binary: str):
-    if not shutil.which(binary):
+    found = shutil.which(binary) or any(
+        os.path.isfile(os.path.join(d, binary)) for d in _BIN_DIRS)
+    if not found:
         raise NetworkError(
             f"{binary} not found in PATH — install it (or its package) to use "
             f"this network backend; 'pasta' remains the default rootless path")
@@ -226,17 +396,20 @@ def start_netns_holder(run_root: str, name: str) -> dict:
             "mntns": f"/proc/{proc.pid}/ns/mnt"}
 
 
-def netavark_setup(net_cfg: dict, holder: dict, container_name: str,
-                   ports: list) -> dict:
-    """Invoke `netavark setup` for a container netns.
+def netavark_prepare(net_cfg: dict, container_name: str, ports: list,
+                     state_dir: str) -> str:
+    """Write the netavark setup request and return the in-keeper shell
+    command that runs `netavark setup` against the container netns.
 
-    netavark wires the bridge/veth and assigns an address; aardvark-dns is
-    managed by netavark when the network includes a dns server. Returns the
-    parsed result JSON (contains the assigned address).
+    The request's netns path is materialised inside the keeper (where the
+    child netns pid is known) via the __NETNS_PID__ placeholder.
     """
-    _ensure_binary("netavark")
     request = {
-        "name": container_name,
+        "name": net_cfg["name"],
+        "container_id": container_name,
+        "container_name": container_name,
+        "netns": "__NETNS_PID__",
+        "network_info": {},
         "networks": {net_cfg["name"]: {
             "interface_name": f"pod{container_name[:6]}"[:12],
             "subnets": [{"subnet": net_cfg["subnet"], "gateway": net_cfg["gateway"]}],
@@ -247,16 +420,55 @@ def netavark_setup(net_cfg: dict, holder: dict, container_name: str,
                            "protocol": "tcp"}
                           for p in ports or []],
     }
-    request_path = os.path.join(os.path.dirname(holder["netns"]), "netavark-in.json")
+    request_path = os.path.join(state_dir, "netavark-in.json")
     with open(request_path, "w") as f:
         json.dump(request, f)
-    env = dict(os.environ, NETAVARK_CONFIG_FILE=request_path)
+    nv, aa = _bin("netavark"), _bin("aardvark-dns")
+    out = os.path.join(state_dir, "netavark-out.json")
+    err = os.path.join(state_dir, "netavark.log")
+    return (f'sed "s|__NETNS_PID__|$CPID|" {request_path} > {request_path}.final && '
+            f"{nv} --rootless true -f {request_path}.final -a {aa} "
+            f"setup /proc/$CPID/ns/net > {out} 2> {err}")
+
+
+def netavark_setup(net_cfg: dict, holder: dict, container_name: str,
+                   ports: list) -> dict:
+    """Invoke `netavark setup` for a container netns.
+
+    netavark wires the bridge/veth and assigns an address; aardvark-dns is
+    managed by netavark when the network includes a dns server. Returns the
+    parsed result JSON (contains the assigned address).
+    """
+    _ensure_binary("netavark")
+    request = {
+        "name": net_cfg["name"],
+        "container_id": container_name,
+        "netns": holder["netns"],
+        "networks": {net_cfg["name"]: {
+            "interface_name": f"pod{container_name[:6]}"[:12],
+            "subnets": [{"subnet": net_cfg["subnet"], "gateway": net_cfg["gateway"]}],
+            "static_ips": None,
+        }},
+        "port_mappings": [{"host_port": p.split(":")[0],
+                           "container_port": p.split(":")[-1],
+                           "protocol": "tcp"}
+                          for p in ports or []],
+    }
+    request_path = os.path.join(holder.get("state") or
+                                os.path.dirname(holder["netns"]),
+                                "netavark-in.json")
+    with open(request_path, "w") as f:
+        json.dump(request, f)
+    # netavark CLI: global options before the subcommand; config JSON comes
+    # from -f (or stdin); the netns path is the positional arg of setup
+    aardvark = _bin("aardvark-dns")
     ret = subprocess.run(
-        ["netavark", "--netns", holder["netns"], "--rootless", "setup", net_cfg["name"]],
-        env=env, capture_output=True, text=True,
+        [_bin("netavark"), "--rootless", "true", "-f", request_path,
+         "-a", aardvark, "setup", holder["netns"]],
+        capture_output=True, text=True,
     )
     if ret.returncode != 0:
-        raise RuntimeError_(f"netavark setup failed: {ret.stderr.strip() or ret.stdout.strip()}")
+        raise NetworkError(f"netavark setup failed: {ret.stderr.strip() or ret.stdout.strip()}")
     try:
         return json.loads(ret.stdout or "{}")
     except ValueError:
@@ -265,10 +477,9 @@ def netavark_setup(net_cfg: dict, holder: dict, container_name: str,
 
 def netavark_teardown(net_cfg: dict, holder: dict, container_name: str):
     """Invoke `netavark teardown` (best effort)."""
-    if not shutil.which("netavark"):
-        return
-    subprocess.run(["netavark", "--netns", holder["netns"], "--rootless",
-                    "teardown", net_cfg["name"]],
+    subprocess.run([_bin("netavark"), "--rootless", "true",
+                    "-a", _bin("aardvark-dns"),
+                    "teardown", holder["netns"]],
                    capture_output=True, text=True)
 
 
@@ -300,7 +511,7 @@ def cni_add(net_cfg: dict, holder: dict, container_name: str, ports: list) -> di
         input=json.dumps(conf), capture_output=True, text=True,
     )
     if ret.returncode != 0:
-        raise RuntimeError_(f"CNI ADD failed: {ret.stderr.strip()}")
+        raise NetworkError(f"CNI ADD failed: {ret.stderr.strip()}")
     return json.loads(ret.stdout or "{}")
 
 

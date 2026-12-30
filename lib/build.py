@@ -118,8 +118,29 @@ class PythonBuilder:
 
     # ---------- 主流程 ----------
 
-    def build(self, context_dir: str, dockerfile: str, tag: str = None) -> str:
+    def build(self, context_dir: str, dockerfile: str, tag: str = None,
+              target: str = None) -> str:
         instructions = parse_dockerfile(dockerfile)
+        if target:
+            # only the instructions of the requested stage: from the FROM
+            # defining it up to (excluding) the next FROM
+            start = end = None
+            for idx, (instr, argstr) in enumerate(instructions):
+                if instr != "FROM":
+                    continue
+                alias = None
+                parts = argstr.split()
+                for i, p in enumerate(parts):
+                    if p.upper() == "AS" and i + 1 < len(parts):
+                        alias = parts[i + 1]
+                if alias == target:
+                    start = idx
+                elif start is not None:
+                    end = idx
+                    break
+            if start is None:
+                raise BuildError(f"target stage not found: {target}")
+            instructions = instructions[start:end]
         context_dir = os.path.abspath(context_dir)
         st = {"id": None, "rootfs": None, "cfg": {},   # 构建状态（镜像/根文件系统/配置）
               "cached": False, "cached_dir": None}
