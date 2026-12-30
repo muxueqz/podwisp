@@ -404,6 +404,13 @@ def netavark_prepare(net_cfg: dict, container_name: str, ports: list,
     The request's netns path is materialised inside the keeper (where the
     child netns pid is known) via the __NETNS_PID__ placeholder.
     """
+    def _int_or_str(v: str):
+        # netavark 要求端口为 u16 整数；非数字（动态端口等）原样保留
+        try:
+            return int(v)
+        except ValueError:
+            return v
+
     request = {
         "name": net_cfg["name"],
         "container_id": container_name,
@@ -415,12 +422,15 @@ def netavark_prepare(net_cfg: dict, container_name: str, ports: list,
             "subnets": [{"subnet": net_cfg["subnet"], "gateway": net_cfg["gateway"]}],
             "static_ips": None,
         }},
-        "port_mappings": [{"host_port": p.split(":")[0],
-                           "container_port": p.split(":")[-1],
-                           "protocol": "tcp"}
+        "port_mappings": [{"host_ip": "",
+                           "host_port": _int_or_str(p.split(":")[0]),
+                           "container_port": _int_or_str(p.split(":")[-1]),
+                           "protocol": "tcp",
+                           "range": 1}
                           for p in ports or []],
     }
     request_path = os.path.join(state_dir, "netavark-in.json")
+    os.makedirs(state_dir, exist_ok=True)  # 调用方可能尚未创建 netns/<name>/
     with open(request_path, "w") as f:
         json.dump(request, f)
     nv, aa = _bin("netavark"), _bin("aardvark-dns")

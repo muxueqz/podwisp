@@ -18,7 +18,7 @@ Source: analysis of containers/podman-compose v1.6.0 (5913 lines).
 |---|---|
 | `--version` | stdout contains a version string |
 | `pull <img>` | exit code 0 on success |
-| `build <args>` | pass-through build args (first version may defer to the buildah backend) |
+| `build <args>` | `-t/-f/--target/--build-arg K=V`; ARG defaults with CLI override; `${VAR}`/`$VAR` expansion in FROM; ARG values exposed to RUN env; `RUN --mount` flags are stripped (cache lost) |
 | `create <args>` | create without starting; exit code 0; supports `-d` semantics (--name etc.) |
 | `start <names...>` | start created containers |
 | `stop <names...>` | stop containers |
@@ -30,7 +30,8 @@ Source: analysis of containers/podman-compose v1.6.0 (5913 lines).
   (running/exited/created…, in order); 2) `inspect -t image -f {{.Id}} <img>`
   → image ID; 3) `inspect <name>` → full JSON array |
 | `exec <ctr> <cmd>` | run inside the container, pass through the exit code |
-| `logs <ctr>` | logs (may be a stub/pass-through file initially) |
+| `logs <ctr>` | `-f/--follow`, `--tail N`/`-n N`, `-t/--timestamps`, `--since`/`--until` (RFC3339/unix/Go-style `1h30m`), `-l/--latest`, `--names`/`--color`/`--details` (no-op); lines persisted with RFC3339 stamps to `bundles/<ctr>/container.log` (append across restarts) |
+| `rmi <img>` / `image rm` | untag ref files (`Untagged: <ref>`), delete `images/<id>` when last ref and unused (`Deleted: <id>`); refuses images in use (`-f` only for non-running containers — running containers' overlay lowerdir points into the image rootfs); `-a/--all` for unused images; `blobs/` kept (shared layer pool); id / tag / digest forms accepted |
 | `pod exists <name>` / `pod create ...` | exit code signals existence; create is accepted |
 | `network exists <name>` / `network create ...` | same |
 | `volume inspect <name>` / `volume create ...` | inspect failure means "not present" |

@@ -340,13 +340,14 @@ def cmd_inspect(rt: ContainerRuntime, store: Store, args):
         elif a in ("-f", "--format"):
             i += 1
             fmt = rest[i]
-        elif a.startswith("-t"):
-            typ = a[3:] if a.startswith("-t") else None
-            if typ is None:
-                i += 1
-                typ = rest[i]
         elif a.startswith("--type="):
             typ = a.split("=", 1)[1]
+        elif a in ("-t", "--type"):
+            # podman-compose 形式：inspect -t image -f {{.Id}} <name>
+            i += 1
+            typ = rest[i]
+        elif a.startswith("-t"):
+            typ = a[2:]
         elif a.startswith("-") and a != "--":
             die_usage("inspect", f"Unknown option: {a}")
         else:
@@ -481,11 +482,30 @@ def cmd_images(rt: ContainerRuntime, store: Store, args):
         elif a.startswith("-") and a != "--":
             die_usage("images", f"Unknown option: {a}")
         i += 1
+    def parse_ref_display(fn):
+        """ref 文件名 -> (repository, tag 显示)。
+
+        文件名 = 原始引用.replace("/", "_")(斜杠信息已丢失):digest 引用先按
+        "@" 分离;tag 按最后一个 ":" 切;"/" 的还原仅在首段呈 registry 形态
+        (含 "." 或 ":")时进行,避免 speaking-app_api 这类本名含 "_" 的引用
+        被误拆。digest 在 TAG 列截断显示。
+        """
+        body, at, digest = fn.partition("@")
+        repo_file, sep, tag = body.rpartition(":")
+        if not sep:
+            repo_file, tag = body, ""
+        first = repo_file.split("_", 1)[0]
+        repo = repo_file.replace("_", "/") \
+            if ("." in first or ":" in first) else repo_file
+        if at:
+            tag = "@" + digest[:19]
+        return repo, tag
+
     rows = []
     for fn in sorted(os.listdir(store.refs)):
         with open(os.path.join(store.refs, fn)) as f:
             img_id = f.read().strip().replace("sha256:", "")
-        repo, _, tag = fn.rpartition(":")
+        repo, tag = parse_ref_display(fn)
         img_dir = os.path.join(store.images, ("sha256:" + img_id).replace(":", "_"))
         try:
             created = rel_time(os.stat(os.path.join(img_dir, "rootfs")).st_mtime)
@@ -514,10 +534,120 @@ def cmd_images(rt: ContainerRuntime, store: Store, args):
             return next((r.get(key, "") for r in rows), "")
         print("\n".join(re.sub(r"\{\{(.*?)\}\}", field, fmt) for r in rows))
         return 0
-    print(f"{'REPOSITORY':<40}{'TAG':<12}{'IMAGE ID':<20}{'CREATED':<20}{'SIZE'}")
+    headers = ("REPOSITORY", "TAG", "IMAGE ID", "CREATED", "SIZE")
+    keys = ("Repository", "Tag", "ID", "Created", "Size")
+    widths = [max([len(h)] + [len(str(r[k])) for r in rows])
+              for h, k in zip(headers, keys)]
+    print("  ".join(h.ljust(w) for h, w in zip(headers, widths)))
     for r in rows:
-        print(f"{r['Repository']:<40}{r['Tag']:<12}{r['ID']:<20}"
-              f"{r['Created']:<20}{r['Size']}")
+        print("  ".join(str(r[k]).ljust(w)
+                        for k, w in zip(keys, widths)).rstrip())
+
+
+def cmd_rmi(rt: ContainerRuntime, store: Store, args):
+    """podman rmi subset: untag refs, delete image dir when last ref.
+
+    -f 允许删除被非运行容器占用的镜像;running 容器的 overlay lowerdir
+    直指镜像 rootfs,即使 -f 也拒绝(避免破坏在跑栈)。blobs/ 为共享层池,
+    不随镜像删除。
+    """
+    import shutil as _shutil
+    rest = args.rest
+    force = False
+    all_ = False
+    refs = []
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("-f", "--force"):
+            force = True
+        elif a in ("-a", "--all"):
+            all_ = True
+        elif a.startswith("-") and a != "--":
+            die_usage("rmi", f"Unknown option: {a}")
+        else:
+            refs.append(a)
+        i += 1
+
+    used = {}
+    for cname, meta in rt.list().items():
+        used.setdefault(meta.get("image"), []).append(cname)
+    # 防御:containers.json 可能与实际运行态脱节(如被外部清空),bundle
+    # 目录的 meta.json 记录了每个容器的镜像,一并纳入占用表
+    if os.path.isdir(rt.bundles):
+        for fname in os.listdir(rt.bundles):
+            mpath = os.path.join(rt.bundles, fname, "meta.json")
+            if not os.path.isfile(mpath):
+                continue
+            try:
+                with open(mpath) as f:
+                    bmeta = json.load(f)
+                used.setdefault(bmeta.get("image"), []).append(fname)
+            except (OSError, ValueError):
+                pass
+
+    def ref_targets():
+        out = {}
+        if os.path.isdir(store.refs):
+            for fname in os.listdir(store.refs):
+                path = os.path.join(store.refs, fname)
+                if os.path.isfile(path):
+                    with open(path) as f:
+                        out[fname] = f.read().strip()
+        return out
+
+    def check_not_in_use(img_id):
+        """podman 语义:失败的 rmi 不改动任何状态,检查须在 untag 前。"""
+        using = sorted(set(used.get(img_id) or []))
+        running = [c for c in using if rt.status(c) == "running"]
+        if running:
+            die(f"image used by running container(s): {', '.join(running)}")
+        if using and not force:
+            die(f"image used by container(s): {', '.join(using)}")
+
+    def remove_image(img_id):
+        img_dir = os.path.join(store.images, img_id.replace(":", "_"))
+        if os.path.isdir(img_dir):
+            _shutil.rmtree(img_dir)
+            print(f"Deleted: {img_id}")
+
+    if all_ and not refs:
+        refs = list(ref_targets().keys())
+        if not refs:
+            die("no images to remove")
+    for ref in refs:
+        ref_file = os.path.join(store.refs, ref.replace("/", "_"))
+        if os.path.isfile(ref_file):
+            with open(ref_file) as f:
+                img_id = f.read().strip()
+        else:
+            hexpart = ref.removeprefix("sha256:").lower()
+            if len(hexpart) != 64 or \
+                    not all(c in "0123456789abcdef" for c in hexpart):
+                die(f"no such image: {ref}")
+            img_id = "sha256:" + hexpart
+        check_not_in_use(img_id)
+        # id 形式(rmi <id>)会连同其余 tag 一起 untag;tag 形式仅当无其他
+        # ref 指向同一 id 时才删除镜像目录
+        if os.path.isfile(ref_file):
+            os.unlink(ref_file)
+            print(f"Untagged: {ref}")
+        for fn, iid in list(ref_targets().items()):
+            if iid == img_id:
+                os.unlink(os.path.join(store.refs, fn))
+                print(f"Untagged: {fn}")
+        remove_image(img_id)
+    return 0
+
+
+def cmd_image(rt: ContainerRuntime, store: Store, args):
+    sub = group_sub(args)
+    rest = (args.rest or [])[1:]
+    if sub == "ls":
+        cmd_images(rt, store, argparse.Namespace(command="images", rest=rest))
+    elif sub == "rm":
+        cmd_rmi(rt, store, argparse.Namespace(command="rmi", rest=rest))
+    return 0
 
 
 def die(msg, code=1):
@@ -682,7 +812,24 @@ def cmd_network(rt: ContainerRuntime, store: Store, args):
             print(cfg["name"])
         elif sub in ("ls", "list"):
             nets = net.load_networks(rt.run_root)
-            print(f"{'NETWORK ID':<14}{'NAME':<32}{'DRIVER':<12}{'SUBNET'}")
+            fmt, noheading = None, False
+            j = 1
+            while j < len(rest):
+                a = rest[j]
+                if a.startswith("--format="):
+                    fmt = a.split("=", 1)[1]
+                elif a == "--format" and j + 1 < len(rest):
+                    j += 1
+                    fmt = rest[j]
+                elif a in ("--noheading", "--no-trunc", "-q"):
+                    noheading = True
+                j += 1
+            if fmt == "{{.Name}}":
+                for n in nets:
+                    print(n)
+                return 0
+            if not noheading:
+                print(f"{'NETWORK ID':<14}{'NAME':<32}{'DRIVER':<12}{'SUBNET'}")
             for n, c in nets.items():
                 print(f"{abs(hash(n)) % 10**12:<14}{n:<32}{c['driver']:<12}"
                       f"{c['subnet']}")
@@ -712,6 +859,7 @@ def cmd_build(rt: ContainerRuntime, store: Store, args):
     from lib.build import PythonBuilder, BuildError
     rest = args.rest
     tag, dockerfile, context, target = None, None, None, None
+    build_args = {}
     i = 0
     while i < len(rest):
         a = rest[i]
@@ -725,6 +873,21 @@ def cmd_build(rt: ContainerRuntime, store: Store, args):
             dockerfile = rest[i]
         elif a.startswith("--file="):
             dockerfile = a.split("=", 1)[1]
+        elif a == "--build-arg":
+            i += 1
+            kv = rest[i]
+            if "=" in kv:
+                k, _, v = kv.partition("=")
+                build_args[k] = v
+            else:
+                build_args[kv] = os.environ.get(kv, "")
+        elif a.startswith("--build-arg="):
+            kv = a.split("=", 1)[1]
+            if "=" in kv:
+                k, _, v = kv.partition("=")
+                build_args[k] = v
+            else:
+                build_args[kv] = os.environ.get(kv, "")
         elif a == "--target" or a.startswith("--target="):
             # multi-stage target: build only the requested stage
             if a == "--target":
@@ -740,7 +903,8 @@ def cmd_build(rt: ContainerRuntime, store: Store, args):
     dockerfile = dockerfile or os.path.join(context, "Dockerfile")
     builder = PythonBuilder(rt, store)
     try:
-        img_id = builder.build(context, dockerfile, tag, target=target)
+        img_id = builder.build(context, dockerfile, tag, target=target,
+                               build_args=build_args)
         print(img_id)
         if tag:
             print(f"Successfully tagged {tag}")
@@ -810,6 +974,155 @@ def cmd_volume(rt: ContainerRuntime, store: Store, args):
     return 0
 
 
+def cmd_logs(rt: ContainerRuntime, store: Store, args):
+    """podman logs subset: line-stamped merged stdout+stderr."""
+    import re
+    import time
+    from datetime import datetime
+    rest = args.rest
+    tail = None
+    follow = False
+    latest = False
+    since = None
+    until = None
+    timestamps = False
+    names = []
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("-f", "--follow"):
+            follow = True
+        elif a in ("--tail", "-n"):
+            i += 1
+            tail = rest[i]
+        elif a.startswith("--tail="):
+            tail = a.split("=", 1)[1]
+        elif a in ("-l", "--latest"):
+            latest = True
+        elif a in ("-t", "--timestamps"):
+            timestamps = True
+        elif a == "--since":
+            i += 1
+            since = rest[i]
+        elif a.startswith("--since="):
+            since = a.split("=", 1)[1]
+        elif a == "--until":
+            i += 1
+            until = rest[i]
+        elif a.startswith("--until="):
+            until = a.split("=", 1)[1]
+        elif a in ("--names", "--color", "--details"):
+            pass  # accepted: v1 输出为合并行流
+        elif a.startswith("-") and a != "--":
+            die_usage("logs", f"Unknown option: {a}")
+        else:
+            names.append(a)
+        i += 1
+
+    ts_re = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?"
+                       r"(?:Z|[+-]\d{2}:\d{2})) (.*)$")
+
+    def parse_ts(v):
+        v = v.strip()
+        try:
+            return float(v)  # unix 时间戳
+        except ValueError:
+            pass
+        try:
+            return datetime.fromisoformat(v.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            pass
+        parts = re.findall(r"(\d+)(ms|[smhd])", v)
+        if parts and "".join(n + u for n, u in parts) == v:
+            secs = 0.0
+            for n, u in parts:
+                secs += int(n) * {"ms": 0.001, "s": 1, "m": 60,
+                                  "h": 3600, "d": 86400}[u]
+            return time.time() - secs
+        die_usage("logs", f"invalid time: {v}")
+
+    since_ts = parse_ts(since) if since else None
+    until_ts = parse_ts(until) if until else None
+
+    if latest and not names:
+        ctrs = rt.list()
+        if not ctrs:
+            die("no containers")
+        names = [max(ctrs, key=lambda n: ctrs[n].get("created_at") or 0)]
+    if len(names) != 1:
+        die_usage("logs", "exactly one container name is required")
+    name = names[0]
+    if not rt.get(name):
+        die(f"no such container: {name}")
+    log = rt.log_path(name)
+    tail_n = None
+    if tail is not None:
+        try:
+            tail_n = int(tail)
+        except ValueError:
+            die_usage("logs", f"invalid --tail value: {tail}")
+
+    def prepare(raw_line):
+        """过滤(since/until)并按 flags 变换一行;返回输出文本或 None。"""
+        nl = "\n" if raw_line.endswith("\n") else ""
+        body = raw_line[:-1] if nl else raw_line
+        m = ts_re.match(body)
+        ts = None
+        if m:
+            try:
+                ts = datetime.fromisoformat(
+                    m.group(1).replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                ts = None
+        if since_ts is not None and (ts is None or ts < since_ts):
+            return None
+        if until_ts is not None and (ts is not None and ts > until_ts):
+            return None
+        if timestamps or not m:
+            return body + nl
+        return m.group(2) + nl
+
+    pos = 0
+    if os.path.exists(log):
+        with open(log, "r", errors="replace") as f:
+            lines = f.read().splitlines(keepends=True)
+        out = [t for t in (prepare(l) for l in lines) if t is not None]
+        if tail_n is not None:
+            out = out[-tail_n:] if tail_n > 0 else []
+        sys.stdout.write("".join(out))
+        sys.stdout.flush()
+        pos = os.path.getsize(log)
+    if not follow:
+        return 0
+    pending = b""
+    while True:
+        if os.path.exists(log):
+            size = os.path.getsize(log)
+            if size < pos:  # log re-created (container removed and restarted)
+                pos = 0
+                pending = b""
+            if size > pos:
+                with open(log, "rb") as f:
+                    f.seek(pos)
+                    pending += f.read()
+                pos = size
+                *done, pending = pending.split(b"\n")
+                for b_line in done:
+                    t = prepare(b_line.decode("utf-8", "replace"))
+                    if t is not None:
+                        sys.stdout.write(t)
+                sys.stdout.flush()
+        if rt.status(name) not in ("running", "created"):
+            # final partial line, then exit like podman when the ctr stops
+            if pending:
+                t = prepare(pending.decode("utf-8", "replace"))
+                if t is not None:
+                    sys.stdout.write(t)
+            break
+        time.sleep(0.3)
+    return 0
+
+
 # Command table: unified signature (rt, store, args) -> int
 COMMANDS = {
     "pull": cmd_pull,
@@ -822,8 +1135,11 @@ COMMANDS = {
     "exec": cmd_exec,
     "ps": cmd_ps,
     "inspect": cmd_inspect,
+    "logs": cmd_logs,
     "wait": cmd_wait,
     "images": cmd_images,
+    "rmi": cmd_rmi,
+    "image": cmd_image,
     "version": cmd_version,
     "build": cmd_build,
     "serve": cmd_serve,
@@ -845,8 +1161,11 @@ COMMAND_HELP = {
     "exec": "Run a command inside a running container",
     "ps": "List containers",
     "inspect": "Show container/image details",
+    "logs": "Fetch container logs (per-line RFC3339 stamps)",
     "wait": "Wait for a container to stop",
     "images": "List local images",
+    "rmi": "Remove images (untag refs, delete when unused)",
+    "image": "Manage images (ls/rm)",
     "build": "Build an image from a Dockerfile (Python backend, cached)",
     "serve": "Start the unix socket server (Docker Engine API subset)",
     "version": "Show the version",
@@ -858,6 +1177,7 @@ COMMAND_HELP = {
 
 # Usage templates for each command (the "rest" arguments)
 GROUP_SUBCOMMANDS = {
+    "image": ["ls", "rm"],
     "network": ["create", "exists", "inspect", "ls", "rm"],
     "volume": ["create", "exists", "inspect", "ls", "rm"],
     "pod": ["create", "exists", "inspect", "kill", "ps", "rm", "start", "stop"],
@@ -874,12 +1194,16 @@ COMMAND_USAGE = {
     "rm": "rm [-f|--force] [-t|--time SECONDS] <container>...",
     "kill": "kill [-s|--signal SIG] <container>...",
     "exec": "exec [-e K=V] [-w dir] [-it] <container> <command> [args...]",
+    "logs": "logs [-f|--follow] [--tail N|-n N] [-t|--timestamps] "
+            "[--since TS] [--until TS] [-l|--latest] <container>",
+    "rmi": "rmi [-f|--force] [-a|--all] <image>...",
+    "image": "image [ls|rm] [--force] [--all] [image...]",
     "ps": "ps [-a|--all] [-q|--quiet] [--filter label=K=V] "
           "[--format json|{{.Names}}]",
     "inspect": "inspect [--format={{.State.Status}}] <name>...",
     "wait": "wait [-c|--condition COND] <container>...",
     "images": "images [-q|--quiet] [--format json|{{.Repository}}]",
-    "build": "build [-t tag] [-f Dockerfile path] [--target stage] <context dir>",
+    "build": "build [-t tag] [-f Dockerfile path] [--target stage] [--build-arg K=V] <context dir>",
     "serve": "serve [socket path] (default /tmp/podwisp.sock)",
     "version": "version",
     "pod": "pod [create|exists|inspect|kill|ps|rm|start|stop] (ignored)",

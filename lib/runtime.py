@@ -29,6 +29,28 @@ class RuntimeError_(Exception):
     pass
 
 
+def copy_host_resolv(rootfs: str) -> None:
+    """把宿主机 /etc/resolv.conf 复制进容器根文件系统。
+
+    alpine/musl 镜像常不带可用 resolver 配置（构建期 apk、容器内 npm 等会
+    DNS 失败）；podman 默认把宿主机 resolv.conf 提供给容器，这里对齐该行为。
+    """
+    try:
+        with open("/etc/resolv.conf", "rb") as f:
+            data = f.read()
+    except OSError:
+        return
+    if not data.strip():
+        return
+    try:
+        etc = os.path.join(rootfs, "etc")
+        os.makedirs(etc, exist_ok=True)
+        with open(os.path.join(etc, "resolv.conf"), "w") as f:
+            f.write(data.decode("utf-8", "replace"))
+    except OSError:
+        pass
+
+
 class ContainerRuntime:
     """Unified wrapper over any OCI runtime (crun/runc/youki/krun)."""
 
@@ -57,6 +79,10 @@ class ContainerRuntime:
 
     def _meta_path(self, name: str) -> str:
         return os.path.join(self.bundles, name, "meta.json")
+
+    def log_path(self, name: str) -> str:
+        """Persistent container stdout/stderr (podman logs source)."""
+        return os.path.join(self.bundles, name, "container.log")
 
     def get(self, name: str):
         return self._load_containers().get(name)
@@ -205,11 +231,11 @@ class ContainerRuntime:
                 "user": {"uid": 0, "gid": 0},
                 "args": (entrypoint + cmd) or ["/bin/sh"],
                 "env": env,
-                "cwd": cfg.get("WorkingDir") or args.get("workdir") or "/",
+                "cwd": args.get("workdir") or cfg.get("WorkingDir") or "/",
                 "capabilities": cap_lists,
             },
             "root": {"path": "rootfs", "readonly": False},
-            "hostname": args.get("hostname") or args["name"],
+            "hostname": (args.get("hostname") or args["name"])[:64],
             "mounts": [
                 # rootless (inside a user-ns) cannot mount proc/sysfs; bind the
                 # host view instead
@@ -251,6 +277,8 @@ class ContainerRuntime:
         bundle = os.path.join(self.bundles, name)
         os.makedirs(os.path.join(bundle, "upper"), exist_ok=True)
         os.makedirs(os.path.join(bundle, "work"), exist_ok=True)
+        # DNS：overlay 模式下 upper/etc 会遮蔽镜像层，这里预注入宿主机配置
+        copy_host_resolv(os.path.join(bundle, "upper"))
 
         user_nets = net.load_networks(self.run_root)
         if args.get("network") in user_nets and self.overlay_ok:
@@ -324,6 +352,7 @@ class ContainerRuntime:
             rootfs_src = self.store.image_dir(image_id) + "/rootfs"
             shutil.copytree(rootfs_src, os.path.join(bundle, "rootfs"),
                             symlinks=True, dirs_exist_ok=True)
+            copy_host_resolv(os.path.join(bundle, "rootfs"))
             args["ns"] = None
 
         self._write_config_json(bundle, image_cfg, {**args, "name": name})
@@ -343,6 +372,9 @@ class ContainerRuntime:
             "created_at": time.time(),
             "command": args.get("command", []),
             "keeper": args.get("ns"),
+            # 与 _build_spec 的 cwd 同优先级：CLI -w > 镜像 WorkingDir > /
+            "cwd": args.get("workdir")
+                   or (image_cfg.get("config") or {}).get("WorkingDir") or "/",
         }
         os.makedirs(bundle, exist_ok=True)
         with open(self._meta_path(name), "w") as f:
@@ -391,7 +423,21 @@ class ContainerRuntime:
                 f"upperdir={bundle}/upper,workdir={bundle}/work,userxattr "
                 f"{bundle}/rootfs || exit 1")
         crun_cmd = self._crun_cmd("run", "--detach", "--bundle", bundle, name)
-        script_lines.append(_shlex.join(crun_cmd))
+        # 容器 stdout/stderr 持久化（podman logs）：经 stamper 逐行打
+        # RFC3339 时间戳后追加到 container.log（重启累积）。管道写端由容器
+        # init 持有，stamper 常驻到容器退出，随后管道 EOF 自然结束。
+        stamper = os.path.join(self.run_root, "log-stamp.py")
+        if not os.path.exists(stamper):
+            with open(stamper, "w") as f:
+                f.write("import sys, datetime\n"
+                        "for line in sys.stdin.buffer:\n"
+                        "    ts = datetime.datetime.now().astimezone()"
+                        ".isoformat(timespec='seconds')\n"
+                        "    sys.stdout.buffer.write(ts.encode() + b' ' + line)\n"
+                        "    sys.stdout.buffer.flush()\n")
+        script_lines.append(_shlex.join(crun_cmd) + " 2>&1 | python3 "
+                            + _shlex.quote(stamper) + " >> "
+                            + _shlex.quote(self.log_path(name)))
         script_path = os.path.join(state, "start.sh")
         with open(script_path, "w") as f:
             f.write("\n".join(script_lines) + "\n")
@@ -431,6 +477,9 @@ class ContainerRuntime:
 
     def delete(self, name: str):
         self._crun("delete", name, check=False)
+        # 失败启动留下的 crun 状态目录会让后续 run 报 cannot open status file
+        shutil.rmtree(os.path.join(self.run_root, "crun-root", name),
+                      ignore_errors=True)
         bundle = os.path.join(self.bundles, name)
         # non-host network: kill the netns keeper first (deleting the netns
         # makes pasta exit on its own)

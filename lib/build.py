@@ -8,17 +8,20 @@
 - 产物为 podwisp 内部镜像（images/<id>/rootfs + config.json），
   不生成 OCI layer tar（不支持 push）。
 
-不支持：RUN --mount、heredoc、ARG 默认值运算的完整语义、shell 变量展开。
+ARG 语义：全局/阶段内 ARG 默认值 + CLI --build-arg 覆盖；FROM 支持 ${VAR}/$VAR
+展开；ARG 值以环境变量形式暴露给 RUN。RUN --mount 的挂载标志会被剥离执行
+（不支持缓存挂载，仅损失缓存层）。仍不支持：heredoc、${VAR:-默认} 运算。
 """
 
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 
-from lib.runtime import RuntimeError_
+from lib.runtime import RuntimeError_, copy_host_resolv
 
 
 def parse_dockerfile(path: str) -> list:
@@ -46,6 +49,30 @@ def parse_dockerfile(path: str) -> list:
         instr, _, rest = s.partition(" ")
         out.append((instr.upper(), rest.strip()))
     return out
+
+
+VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def expand_vars(text: str, variables: dict) -> str:
+    """${NAME}/$NAME 变量展开；未定义变量展开为空串。"""
+    def repl(m):
+        name = m.group(1) or m.group(2)
+        return str(variables.get(name, ""))
+    return VAR_RE.sub(repl, text)
+
+
+def parse_arg(argstr: str):
+    """`NAME` / `NAME=default` -> (name, default)；无默认值时 default 为 None。"""
+    argstr = argstr.strip()
+    if "=" in argstr:
+        name, _, default = argstr.partition("=")
+        name = name.strip()
+        default = default.strip()
+        if len(default) >= 2 and default[0] == default[-1] and default[0] in "\"'":
+            default = default[1:-1]
+        return name, default
+    return argstr, None
 
 
 class BuildError(Exception):
@@ -87,6 +114,7 @@ class PythonBuilder:
 
     def _run_in_container(self, rootfs: str, command: list, env: list):
         """在 crun 容器内执行 RUN 命令（rootfs 为直接可写副本）。"""
+        copy_host_resolv(rootfs)  # apk/pip 等 RUN 步骤需要可用 DNS
         bundle = rootfs + ".bundle"
         os.makedirs(bundle, exist_ok=True)
         spec = {
@@ -119,8 +147,24 @@ class PythonBuilder:
     # ---------- 主流程 ----------
 
     def build(self, context_dir: str, dockerfile: str, tag: str = None,
-              target: str = None) -> str:
+              target: str = None, build_args: dict = None) -> str:
         instructions = parse_dockerfile(dockerfile)
+        # 全局 ARG（首个 FROM 之前）：只用于 FROM 展开；CLI --build-arg 优先
+        self.cli_args = dict(build_args or {})
+        first_from = next((i for i, (ins, _) in enumerate(instructions)
+                           if ins == "FROM"), None)
+        if first_from is None:
+            raise BuildError("no FROM instruction")
+        global_defaults = {}
+        for ins, argstr in instructions[:first_from]:
+            if ins == "ARG":
+                name, default = parse_arg(argstr)
+                if default is not None:
+                    global_defaults[name] = default
+                else:
+                    global_defaults.setdefault(name, "")
+        self.base_args = {**global_defaults, **self.cli_args}
+        instructions = instructions[first_from:]
         if target:
             # only the instructions of the requested stage: from the FROM
             # defining it up to (excluding) the next FROM
@@ -143,7 +187,8 @@ class PythonBuilder:
             instructions = instructions[start:end]
         context_dir = os.path.abspath(context_dir)
         st = {"id": None, "rootfs": None, "cfg": {},   # 构建状态（镜像/根文件系统/配置）
-              "cached": False, "cached_dir": None}
+              "cached": False, "cached_dir": None,
+              "args": dict(self.base_args)}
         self.stages = {}     # 每次构建重置
 
         for instr, argstr in instructions:
@@ -153,7 +198,12 @@ class PythonBuilder:
                 continue
             # 缓存键在分发前计算（RUN/COPY handler 依赖 st["cached"]）
             if instr != "ARG" and st["id"] is not None:
-                st["key"] = self._cache_key(st["id"], f"{instr} {argstr}")
+                key_text = f"{instr} {argstr}"
+                if instr in ("RUN", "ENV"):
+                    # RUN/ENV 消费 ARG 值：值变化必须使缓存失效
+                    key_text += "\x00" + json.dumps(
+                        st.get("args") or {}, sort_keys=True)
+                st["key"] = self._cache_key(st["id"], key_text)
                 st["cached_dir"] = self._image_dir(st["key"])
                 st["cached"] = os.path.isdir(
                     os.path.join(st["cached_dir"], "rootfs"))
@@ -173,6 +223,7 @@ class PythonBuilder:
     # ---------- 指令 handler（dict 分发） ----------
 
     def _step_from(self, st: dict, argstr: str, context_dir: str):
+        argstr = expand_vars(argstr, self.base_args)
         parts = argstr.split()
         base = parts[0]
         stage_alias = None
@@ -188,24 +239,41 @@ class PythonBuilder:
         st["cfg"] = self.store.image_config(st["id"]).get("config", {}) or {}
         if stage_alias:
             self.stages[stage_alias] = st["id"]
+        # 新阶段：阶段内 ARG 从 全局默认 + CLI 值 起步
+        st["args"] = dict(self.base_args)
 
     def _step_arg(self, st: dict, argstr: str, context_dir: str):
-        pass  # 简化：ARG 不参与缓存键（第一版）
+        """阶段内 ARG：CLI --build-arg > 阶段默认值 > 继承的全局值。"""
+        name, default = parse_arg(argstr)
+        if name in self.cli_args:
+            st["args"][name] = self.cli_args[name]
+        elif default is not None:
+            st["args"][name] = default
+        else:
+            st["args"].setdefault(name, self.base_args.get(name, ""))
 
     def _step_run(self, st: dict, argstr: str, context_dir: str):
         if st["cached"]:
             print(f"  -> cached: {argstr[:40]}", file=sys.stderr)
             st["id"], st["rootfs"] = st["key"], st["cached_dir"] + "/rootfs"
             return
+        # RUN --mount=... 挂载标志不支持：剥离后执行（仅损失缓存层）
+        cmd = re.sub(r"^(?:--mount=\S+\s+)+", "", argstr)
+        if cmd != argstr:
+            print("  -> RUN --mount 已剥离（不支持缓存挂载，仅损失缓存层）",
+                  file=sys.stderr)
         work = st["cached_dir"]  # 直接构建到目标目录（幂等）
         if os.path.isdir(work):
             shutil.rmtree(work)
         os.makedirs(os.path.join(work, "rootfs"), exist_ok=True)
         shutil.copytree(st["rootfs"], os.path.join(work, "rootfs"),
                         symlinks=True, dirs_exist_ok=True)
+        # ARG 值按 Docker 语义以环境变量暴露给 RUN
+        env = list(st["cfg"].get("Env") or []) + \
+            [f"{k}={v}" for k, v in (st.get("args") or {}).items()]
         self._run_in_container(os.path.join(work, "rootfs"),
-                               ["/bin/sh", "-c", argstr],
-                               st["cfg"].get("Env") or [])
+                               ["/bin/sh", "-c", cmd],
+                               env)
         st["id"], st["rootfs"] = st["key"], os.path.join(work, "rootfs")
         print(f"  -> run: {argstr[:40]}", file=sys.stderr)
 
@@ -242,13 +310,15 @@ class PythonBuilder:
 
     def _step_env(self, st: dict, argstr: str, context_dir: str):
         cfg = st["cfg"]
+        vars_ = dict(st.get("args") or {})
         if "=" in argstr:
             # Docker 风格 ENV K=V [K2=V2 ...]（无空格键值对）
             for kv in argstr.split():
-                cfg["Env"] = (cfg.get("Env") or []) + [kv]
+                cfg["Env"] = (cfg.get("Env") or []) + [expand_vars(kv, vars_)]
         else:
             k, _, v = argstr.partition(" ")
-            cfg["Env"] = (cfg.get("Env") or []) + [f"{k}={v.strip()}"]
+            cfg["Env"] = (cfg.get("Env") or []) + \
+                [expand_vars(f"{k}={v.strip()}", vars_)]
 
     def _step_cmd(self, st: dict, argstr: str, context_dir: str):
         st["cfg"]["Cmd"] = json.loads(argstr) if argstr.startswith("[") else \

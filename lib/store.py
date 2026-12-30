@@ -9,6 +9,7 @@ Directory layout (store_root, default ~/.local/share/podwisp):
 
 import gzip
 import hashlib
+import http.client
 import json
 import os
 import shutil
@@ -79,6 +80,10 @@ class Reference:
         digest = None
         if "@" in ref:
             repo, digest = ref.split("@", 1)
+            # repo:tag@digest —— digest 优先，tag 必须从 repo 段剥掉，
+            # 否则拼出的 manifest 路径带冒号（registry 404）
+            if ":" in repo and "/" not in repo.rsplit(":", 1)[1]:
+                repo, tag = repo.rsplit(":", 1)
         elif ":" in ref and "/" not in ref.rsplit(":", 1)[1]:
             repo, tag = ref.rsplit(":", 1)
         # registry normalization
@@ -182,7 +187,8 @@ class Store:
                         data = r.read()
                         ctypes = r.headers.get("Content-Type", "")
                     return data, ctypes, headers, base
-                except (urllib.error.URLError, urllib.error.HTTPError) as e:
+                except (OSError, http.client.HTTPException) as e:
+                    # URLError/RemoteDisconnected 等网络类错误统一走重试
                     last_err = e
                     time.sleep(1 + attempt)
         raise RegistryError(f"pull manifest {ref.original}: all hosts failed ({last_err})")
@@ -205,7 +211,7 @@ class Store:
                     if hashlib.sha256(data).hexdigest() != expect_hex:
                         raise RegistryError(f"digest mismatch for {digest}")
                     return data
-                except (urllib.error.URLError, urllib.error.HTTPError) as e:
+                except (OSError, http.client.HTTPException) as e:
                     last_err = e
             time.sleep(1 + attempt)
         raise RegistryError(f"fetch blob {digest}: all hosts failed ({last_err})")
