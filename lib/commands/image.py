@@ -220,47 +220,23 @@ def cmd_tag(rt: ContainerRuntime, store: Store, args):
 
 def cmd_build(rt: ContainerRuntime, store: Store, args):
     from lib.build import PythonBuilder, BuildError
-    rest = args.rest
-    tag, dockerfile, context, target = None, None, None, None
+    # Tolerant parsing: compose/podman build flags we do not implement
+    # (--network, --pull, ...) are skipped token-by-token as before.
+    opts, pos = _parse_simple_flags(
+        "build", args.rest or [],
+        value_opts=("t", "tag", "f", "file", "build-arg", "target"),
+        multi_opts=("build-arg",), ignore_unknown=True)
+    tag = _opt(opts, "t", "tag")
+    dockerfile = _opt(opts, "f", "file")
+    target = _opt(opts, "target")
+    context = pos[0] if pos else None
     build_args = {}
-    i = 0
-    while i < len(rest):
-        a = rest[i]
-        if a in ("-t", "--tag"):
-            i += 1
-            tag = rest[i]
-        elif a.startswith("--tag="):
-            tag = a.split("=", 1)[1]
-        elif a in ("-f", "--file"):
-            i += 1
-            dockerfile = rest[i]
-        elif a.startswith("--file="):
-            dockerfile = a.split("=", 1)[1]
-        elif a == "--build-arg":
-            i += 1
-            kv = rest[i]
-            if "=" in kv:
-                k, _, v = kv.partition("=")
-                build_args[k] = v
-            else:
-                build_args[kv] = os.environ.get(kv, "")
-        elif a.startswith("--build-arg="):
-            kv = a.split("=", 1)[1]
-            if "=" in kv:
-                k, _, v = kv.partition("=")
-                build_args[k] = v
-            else:
-                build_args[kv] = os.environ.get(kv, "")
-        elif a == "--target" or a.startswith("--target="):
-            # multi-stage target: build only the requested stage
-            if a == "--target":
-                i += 1
-                target = rest[i]
-            else:
-                target = a.split("=", 1)[1]
-        elif context is None and not a.startswith("-"):
-            context = a
-        i += 1
+    for kv in opts.get("build-arg", []):
+        if "=" in kv:
+            k, _, v = kv.partition("=")
+            build_args[k] = v
+        else:
+            build_args[kv] = os.environ.get(kv, "")
     if not context:
         die_error("no context directory and no Containerfile specified")
     if not os.path.isdir(context):

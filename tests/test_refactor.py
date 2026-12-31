@@ -1375,3 +1375,34 @@ class TestStateLockedContext(unittest.TestCase):
             self.assertEqual(done, [])
         t.join(timeout=5)
         self.assertEqual(done, [True])
+
+
+class TestBuildTolerantParsing(unittest.TestCase):
+    def test_unknown_flags_skipped_known_parsed(self):
+        import argparse as _ap
+        import contextlib
+        import io
+        import lib.build as build_mod
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        seen = {}
+
+        class FakeBuilder:
+            def __init__(self, rt, store): pass
+            def build(self, context, dockerfile, tag, target=None, build_args=None):
+                seen.update(context=context, dockerfile=dockerfile, tag=tag,
+                            target=target, build_args=build_args)
+                return "sha256:fake"
+
+        out = io.StringIO()
+        with mock.patch.object(build_mod, "PythonBuilder", FakeBuilder), \
+             mock.patch.dict(os.environ, {"MYARG": "fromenv"}):
+            with contextlib.redirect_stdout(out):
+                rc = podwisp.cmd_build(None, None, _ap.Namespace(
+                    command="build",
+                    rest=["--network=host", "-t", "myimg", "--pull=true",
+                          "--build-arg", "MYARG", "--build-arg", "X=1",
+                          tmp]))
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen["context"], tmp)
+        self.assertEqual(seen["tag"], "myimg")
+        self.assertEqual(seen["build_args"], {"MYARG": "fromenv", "X": "1"})
