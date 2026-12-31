@@ -923,6 +923,27 @@ def cmd_exec(rt: ContainerRuntime, store: Store, args):
 
 
 def cmd_version(rt: ContainerRuntime, store: Store, args):
+    """podman version subset: plain text plus a small --format subset."""
+    fmt = None
+    rest = args.rest or []
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a.startswith("--format="):
+            fmt = a.split("=", 1)[1]
+        elif a in ("-f", "--format"):
+            i += 1
+            fmt = rest[i]
+        i += 1
+    if fmt == "json":
+        info = {"Client": {"Version": VERSION, "APIVersion": "1.40.0"},
+                "Server": {"Version": VERSION, "APIVersion": "1.40.0"}}
+        print(json.dumps(info, indent=2))
+        return 0
+    if fmt and "{{" in fmt:
+        print(_tmpl_eval(fmt, {"Client": {"Version": VERSION},
+                               "Server": {"Version": VERSION}}))
+        return 0
     print(f"podwisp version {VERSION}")
     return 0
 

@@ -26,10 +26,8 @@ Source: analysis of containers/podman-compose v1.6.0 (5913 lines).
 | `kill <names...>` | send a signal |
 | `wait <args>` | `wait --condition=stopped <name>` blocks until stopped |
 | `ps` | list containers |
-| `inspect` | 1) `inspect --format={{.State.Status}} <names>` → one status per name
-  (running/exited/created…, in order); 2) `inspect -t image -f {{.Id}} <img>`
-  → image ID; 3) `inspect <name>` → full JSON array |
-| `exec <ctr> <cmd>` | run inside the container, pass through the exit code |
+| `inspect` | podman-shaped JSON: containers (Id/Created/Path/Args/State{Status,Running,Paused,Restarting,OOMKilled,Dead,Pid,ExitCode,StartedAt,FinishedAt}/Image/ImageName/ImageID/Name/Platform/HostConfig{NetworkMode,Binds,PortBindings}/Mounts/NetworkSettings{Ports,Networks}/Config{Env,Cmd,Image,WorkingDir,Labels}; Pid live from the crun state) and images (Id/RepoTags/Created/Architecture/Os/Config/Rootfs). `--format/-f` evaluates a small `{{.Field.Sub}}` template subset (`{{.State.Status}}`, `{{.Id}}`, `{{.State.Pid}}`…; unknown templates fall back to the full JSON); `-a/--all`, `-s/--size`, `-l/--latest` accepted. Missing objects: podman-style `Error: no container with name or ID "X" found: no such container`, exit 125 |
+| `exec <ctr> <cmd>` | run inside the container, pass through the exit code; missing container → podman-style error + exit 125; a wiped bundle → `container state missing (<path>) … recreate with "podwisp run"` (125, no raw traceback); the overlay mount fails loudly (125); local exec inherits the terminal stdio (interactive sessions work without a pty) and forwards SIGINT/SIGTERM to the child, returning the real exit code; `-it/-i/-d` accepted; the shared-netns path relays output via a log file + done-marker |
 | `logs <ctr>` | `-f/--follow`, `--tail N`/`-n N`, `-t/--timestamps`, `--since`/`--until` (RFC3339/unix/Go-style `1h30m`), `-l/--latest`, `--names`/`--color`/`--details` (no-op); lines persisted with RFC3339 stamps to `bundles/<ctr>/container.log` (append across restarts) |
 | `rmi <img>` / `image rm` | untag ref files (`Untagged: <ref>`), delete `images/<id>` when last ref and unused (`Deleted: <id>`); refuses images in use (`-f` only for non-running containers — running containers' overlay lowerdir points into the image rootfs); `-a/--all` for unused images; `blobs/` kept (shared layer pool); id / tag / digest forms accepted |
 | `pod exists <name>` / `pod create ...` | exit code signals existence; create is accepted |
