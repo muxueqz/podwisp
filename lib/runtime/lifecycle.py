@@ -85,66 +85,20 @@ class LifecycleMixin:
         return name
 
 
-    def start(self, name: str):
-        """Start the container. Everything runs inside nsd (the shared user
-        ns): joining keeper netns from the host is denied, and the full uid
-        map lets images chown to non-root users (redis uid 999)."""
-        import shlex as _shlex
-        meta = self.get(name)
-        if not meta:
-            raise NoSuchContainerError(name)
-        # The bundle/netns/crun paths are keyed by the real container name
-        name = meta.get("name") or name
-        bundle = os.path.join(self.bundles, name)
-        state = os.path.join(self.run_root, "netns", name)
-        os.makedirs(state, exist_ok=True)
-        if meta.get("net_driver") == "shared":
-            # Pre-check: the DNS server may have died with nsd/churn -> if
-            # un-joinable, force-restart it (host-side open is unrestricted)
-            dns_pid_file = netops.dns_pid_file(self.run_root, meta["network"])
-            if not net.netns_joinable_from_nsd(self.run_root, dns_pid_file):
-                net.refresh_aardvark(self.run_root, meta["network"],
-                                     [(name, [name] + list(meta.get("aliases")
-                                                           or []))],
-                                     force=True)
-                # other containers joined the old netns which died with the
-                # old server -> restart them to rejoin (this one starts below)
-                netops.restart_shared_peers(self, meta["network"], name)
-        script_lines = []
-        keeper = meta.get("keeper")
-        if keeper and meta["network"] != "host":
-            if meta.get("net_driver") == "pasta":
-                # the keeper's overlay is already mounted; join its netns
-                script_lines.append(_shlex.join(
-                    ["pasta", "--netns", keeper["netns"], "--no-pidns",
-                     "--config-net", *net.parse_ports(meta.get("ports", []))]))
-            elif meta.get("net_driver") == "shared":
-                # Shared netns: the overlay is mounted in the nsd context;
-                # the netns entry happens via nsenter on the crun line below
-                # (config.json declares no network ns — this avoids crun's
-                # EPERM on ns-file open in nested sandboxes)
-                script_lines.append(netops.overlay_mount_cmd(
-                    f"{self.store.image_dir(meta['image'])}/rootfs",
-                    f"{bundle}/upper", f"{bundle}/work",
-                    f"{bundle}/rootfs") + " || exit 1")
-        else:
-            # host network: mount the overlay inside nsd before crun
-            script_lines.append(netops.overlay_mount_cmd(
-                f"{self.store.image_dir(meta['image'])}/rootfs",
-                f"{bundle}/upper", f"{bundle}/work",
-                f"{bundle}/rootfs") + " || exit 1")
-        # stop-then-start flow: leftover crun state (stopped/created) makes
-        # run fail with "already exists" — clear the state before run (the
-        # config.json stays in the bundle)
-        st = self.status(name)
-        if st in ("stopped", "created"):
-            self._crun("delete", name, check=False)
-        crun_cmd = self._crun_cmd("run", "--detach", "--bundle", bundle, name)
-        # Container stdout/stderr persistence (podman logs): stamped line by
-        # line with RFC3339 timestamps and appended to container.log
-        # (accumulating across restarts). The pipe's write end is held by the
-        # container init; the stamper stays alive until the container exits,
-        # then ends naturally on pipe EOF.
+    def _shared_dns_precheck(self, name: str, meta: dict):
+        """Shared-netns pre-check: if the DNS server netns is un-joinable
+        (died with nsd), force-restart it and restart other peers."""
+        dns_pid_file = netops.dns_pid_file(self.run_root, meta["network"])
+        if not net.netns_joinable_from_nsd(self.run_root, dns_pid_file):
+            net.refresh_aardvark(
+                self.run_root, meta["network"],
+                [(name, [name] + list(meta.get("aliases") or []))],
+                force=True)
+            netops.restart_shared_peers(self, meta["network"], name)
+
+    def _ensure_stamper(self) -> str:
+        """log-stamp.py: stamps child output lines with RFC3339 timestamps
+        into container.log (created once per run_root)."""
         stamper = os.path.join(self.run_root, "log-stamp.py")
         if not os.path.exists(stamper):
             with open(stamper, "w") as f:
@@ -154,9 +108,32 @@ class LifecycleMixin:
                         ".isoformat(timespec='seconds')\n"
                         "    sys.stdout.buffer.write(ts.encode() + b' ' + line)\n"
                         "    sys.stdout.buffer.flush()\n")
-        crun_pipe = (_shlex.join(crun_cmd) + " 2>&1 | python3 "
-                     + _shlex.quote(stamper) + " >> "
-                     + _shlex.quote(self.log_path(name)))
+        return stamper
+
+    def _build_start_script(self, name: str, bundle: str, meta: dict,
+                            crun_cmd: list) -> str:
+        """Generate start.sh: overlay/netns preamble, crun run piped through
+        the timestamp stamper into container.log, optionally inside nsenter."""
+        script_lines = []
+        keeper = meta.get("keeper")
+        ovl_cmd = lambda: netops.overlay_mount_cmd(
+            f"{self.store.image_dir(meta['image'])}/rootfs",
+            f"{bundle}/upper", f"{bundle}/work", f"{bundle}/rootfs") + " || exit 1"
+        if keeper and meta["network"] != "host":
+            if meta.get("net_driver") == "pasta":
+                # the keeper's overlay is already mounted; join its netns
+                script_lines.append(shlex_join(
+                    ["pasta", "--netns", keeper["netns"], "--no-pidns",
+                     "--config-net", *net.parse_ports(meta.get("ports", []))]))
+            elif meta.get("net_driver") == "shared":
+                # Shared netns: the overlay is mounted in the nsd context;
+                # the netns entry happens via nsenter on the crun line below
+                script_lines.append(ovl_cmd())
+        else:
+            script_lines.append(ovl_cmd())
+        stamper = self._ensure_stamper()
+        crun_pipe = (shlex_join(crun_cmd) + " 2>&1 | python3 "
+                     + shq(stamper) + " >> " + shq(self.log_path(name)))
         if meta.get("net_driver") == "shared":
             # python setns only affects the python subprocess itself — sh/crun
             # do not inherit it → use nsenter: it setns's its own process then
@@ -166,12 +143,35 @@ class LifecycleMixin:
             script_lines.append(
                 "NS_PID=$(cat " + shq(pid_file) + "); "
                 "nsenter --net=/proc/$NS_PID/ns/net -- sh -c "
-                + _shlex.quote(crun_pipe))
+                + shq(crun_pipe))
         else:
             script_lines.append(crun_pipe)
+        return "\n".join(script_lines) + "\n"
+
+    def start(self, name: str):
+        """Start the container. Everything runs inside nsd (the shared user
+        ns): joining keeper netns from the host is denied, and the full uid
+        map lets images chown to non-root users (redis uid 999)."""
+        meta = self.get(name)
+        if not meta:
+            raise NoSuchContainerError(name)
+        # The bundle/netns/crun paths are keyed by the real container name
+        name = meta.get("name") or name
+        bundle = os.path.join(self.bundles, name)
+        state = os.path.join(self.run_root, "netns", name)
+        os.makedirs(state, exist_ok=True)
+        if meta.get("net_driver") == "shared":
+            self._shared_dns_precheck(name, meta)
+        # stop-then-start flow: leftover crun state (stopped/created) makes
+        # run fail with "already exists" — clear the state before run (the
+        # config.json stays in the bundle)
+        if self.status(name) in ("stopped", "created"):
+            self._crun("delete", name, check=False)
+        crun_cmd = self._crun_cmd("run", "--detach", "--bundle", bundle, name)
+        script = self._build_start_script(name, bundle, meta, crun_cmd)
         script_path = os.path.join(state, "start.sh")
         with open(script_path, "w") as f:
-            f.write("\n".join(script_lines) + "\n")
+            f.write(script)
         log = os.path.join(self.run_root, f"start-{name}.log")
         net.run_in_nsd(self.run_root, script_path, log)
         wait_until(lambda: self.status(name) in ("running", "stopped"), 8, 0.2)
@@ -184,7 +184,6 @@ class LifecycleMixin:
         # container becomes resolvable immediately)
         self.refresh_dns_all(networks=meta["network"]
                               if meta.get("net_driver") == "shared" else None)
-
 
     def foreground_cmd(self, name: str) -> list:
         """Foreground run: returns the start command (host uses the unshare

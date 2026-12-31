@@ -34,6 +34,44 @@ def _nsd_state(run_root: str) -> str:
     return os.path.join(run_root, "nsd")
 
 
+def _nsd_script(sh_path: str, fifo: str, ready_file: str) -> None:
+    with open(sh_path, "w") as f:
+        # grep reads the content: /proc files stat as size 0, so [ -s ] lies
+        f.write("until grep -q . /proc/self/uid_map; do sleep 0.1; done\n"
+                f"exec 3<> {fifo}\n"
+                f"echo ready > {ready_file}\n"
+                "while read -r line <&3; do\n"
+                '    eval "$line" &\n'
+                "done\n")
+
+
+def _map_uid_gid(pid: int) -> None:
+    """Map the full uid/gid range into the child user-ns (allows chown to
+    any container user, e.g. redis uid 999)."""
+    uid = os.getuid()
+    subuid = _subuid_range("/etc/subuid", uid)
+    subgid = _subuid_range("/etc/subgid", uid)
+    for helper, map_file, sub_start in (("newuidmap", "uid_map", subuid),
+                                        ("newgidmap", "gid_map", subgid)):
+        try:
+            with open("/proc/%d/setgroups" % pid, "w") as f:
+                f.write("deny\n")
+        except OSError:
+            pass
+        if sub_start is not None:
+            subprocess.run([helper, str(pid), "0", str(uid), "1",
+                            "1", str(sub_start), "65536"], check=False)
+        else:
+            subprocess.run([helper, str(pid), "0", str(uid), "1"], check=False)
+        def _map_landed():
+            try:
+                with open(f"/proc/{pid}/{map_file}") as f:
+                    return bool(f.read().strip())
+            except OSError:
+                return False
+        wait_until(_map_landed, 5, 0.1)
+
+
 def start_nsd(run_root: str) -> dict:
     """Start (or reuse) the per-run_root namespace daemon.
 
@@ -43,10 +81,6 @@ def start_nsd(run_root: str) -> dict:
     privileges (setns: Permission denied), so nsd executes those pieces via
     a fifo command channel instead — the podman rootless model, where all
     containers share a single user namespace.
-
-    The full uid range is mapped (--map-users=auto) so processes inside can
-    chown to any container user (e.g. redis uid 999); falls back to
-    --map-root-user on older util-linux.
     """
     state = _nsd_state(run_root)
     os.makedirs(state, exist_ok=True)
@@ -65,14 +99,7 @@ def start_nsd(run_root: str) -> dict:
     os.mkfifo(fifo)
     sh_path = os.path.join(state, "nsd.sh")
     ready_file = os.path.join(state, "ready")
-    with open(sh_path, "w") as f:
-        # grep reads the content: /proc files stat as size 0, so [ -s ] lies
-        f.write("until grep -q . /proc/self/uid_map; do sleep 0.1; done\n"
-                f"exec 3<> {fifo}\n"
-                f"echo ready > {ready_file}\n"
-                "while read -r line <&3; do\n"
-                "    eval \"$line\" &\n"
-                "done\n")
+    _nsd_script(sh_path, fifo, ready_file)
     try:
         os.unlink(ready_file)
     except OSError:
@@ -81,30 +108,7 @@ def start_nsd(run_root: str) -> dict:
         ["unshare", "--user", "--mount", "sh", sh_path],
         stdout=DEVNULL, stderr=DEVNULL, start_new_session=True)
     pid = proc.pid  # unshare execs the shell: same pid, inside the new userns
-    uid = os.getuid()
-    subuid = _subuid_range("/etc/subuid", uid)
-    subgid = _subuid_range("/etc/subgid", uid)
-    for helper, map_file, sub_start in (("newuidmap", "uid_map", subuid),
-                                        ("newgidmap", "gid_map", subgid)):
-        setgroups = "/proc/%d/setgroups" % pid
-        try:
-            with open(setgroups, "w") as f:
-                f.write("deny\n")
-        except OSError:
-            pass
-        if sub_start is not None:
-            subprocess.run([helper, str(pid), "0", str(uid), "1",
-                            "1", str(sub_start), "65536"], check=False)
-        else:
-            subprocess.run([helper, str(pid), "0", str(uid), "1"], check=False)
-        # wait until the map lands
-        def _map_landed():
-            try:
-                with open(f"/proc/{pid}/{map_file}") as f:
-                    return bool(f.read().strip())
-            except OSError:
-                return False
-        wait_until(_map_landed, 5, 0.1)
+    _map_uid_gid(pid)
     # nsd serves commands only after it holds the fifo open (exec 3<>);
     # without this handshake, early fifo writes would be lost with the
     # pipe buffer when no reader fd exists
@@ -126,6 +130,36 @@ def run_in_nsd(run_root: str, script_path: str, log_path: str):
         os.close(fd)
 
 
+def _keeper_script(mount_cmd: str, state: str, netavark_cmd) -> str:
+    if netavark_cmd:
+        return (f"{mount_cmd} || exit 1\n"
+                f"unshare --net -- sleep infinity &\n"
+                f"CPID=$!\n"
+                f"echo $CPID > {shq(os.path.join(state, 'netns.pid'))}\n"
+                f"{netavark_cmd}\n"
+                f"wait $CPID 2>/dev/null\n"
+                f"exec sleep infinity\n")
+    return f"{mount_cmd}\nexec sleep infinity\n"
+
+
+def _wait_keeper_netns(pid_file: str, default: str) -> str:
+    found = {}
+
+    def _ready():
+        try:
+            with open(pid_file) as f:
+                cpid = f.read().strip()
+        except OSError:
+            return False
+        if cpid:
+            found["netns"] = f"/proc/{cpid}/ns/net"
+            return True
+        return False
+
+    wait_until(_ready, 5, 0.1)
+    return found.get("netns", default)
+
+
 def start_keeper(run_root: str, name: str, ovl_opts: dict,
                  netavark_cmd: str = None) -> dict:
     """Start a netns keeper inside nsd: mounts the overlay and (netavark
@@ -144,40 +178,14 @@ def start_keeper(run_root: str, name: str, ovl_opts: dict,
             pass
     mount_cmd = (f"mount -t overlay overlay -o "
                  f"{shq(overlay_opts(ovl_opts['lower'], ovl_opts['upper'], ovl_opts['work']))} {shq(ovl_opts['merged'])}")
-    if netavark_cmd:
-        script = (
-            f"{mount_cmd} || exit 1\n"
-            f"unshare --net -- sleep infinity &\n"
-            f"CPID=$!\n"
-            f"echo $CPID > {shq(os.path.join(state, 'netns.pid'))}\n"
-            f"{netavark_cmd}\n"
-            f"wait $CPID 2>/dev/null\n"
-            f"exec sleep infinity\n"
-        )
-    else:
-        script = f"{mount_cmd}\nexec sleep infinity\n"
     script_path = os.path.join(state, "keeper.sh")
     with open(script_path, "w") as f:
-        f.write(script)
+        f.write(_keeper_script(mount_cmd, state, netavark_cmd))
     run_in_nsd(run_root, script_path, os.path.join(state, "keeper.out"))
     netns = f"/proc/{nsd['pid']}/ns/net"
     if netavark_cmd:
         # netns comes from the child created inside nsd; poll for it
-        pid_file = os.path.join(state, "netns.pid")
-        _found = {}
-
-        def _netns_ready():
-            try:
-                with open(pid_file) as f:
-                    cpid = f.read().strip()
-            except OSError:
-                return False
-            if cpid:
-                _found["netns"] = f"/proc/{cpid}/ns/net"
-                return True
-            return False
-        wait_until(_netns_ready, 5, 0.1)
-        netns = _found.get("netns", netns)
+        netns = _wait_keeper_netns(os.path.join(state, "netns.pid"), netns)
     return {
         "pid": nsd["pid"],
         "netns": netns,
