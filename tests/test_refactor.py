@@ -1122,3 +1122,27 @@ class TestDirSizeAndFilteredTail(unittest.TestCase):
                 rest=["--tail", "3", "--since", since, "web"]))
         self.assertEqual(rc, 0)
         self.assertEqual(out.getvalue(), "line47\nline48\nline49\n")
+
+
+class TestCreateImageFromTar(unittest.TestCase):
+    def test_applies_once_and_idempotent(self):
+        store = Store(tempfile.mkdtemp(dir=_test_tmp()))
+        calls = []
+
+        def apply(rootfs):
+            calls.append(rootfs)
+            with open(os.path.join(rootfs, "hello.txt"), "w") as f:
+                f.write("hi")
+
+        cfg = {"Env": ["A=1"]}
+        img_id = store.create_image_from_tar(apply, cfg)
+        self.assertEqual(img_id, store.image_id_for_cfg(cfg))
+        self.assertEqual(len(calls), 1)
+        again = store.create_image_from_tar(apply, cfg)
+        self.assertEqual(again, img_id)
+        self.assertEqual(len(calls), 1)  # not re-applied on cache hit
+        rootfs = os.path.join(store.image_dir(img_id), "rootfs")
+        with open(os.path.join(rootfs, "hello.txt")) as f:
+            self.assertEqual(f.read(), "hi")
+        leftovers = [d for d in os.listdir(store.images) if ".tmp." in d]
+        self.assertEqual(leftovers, [])

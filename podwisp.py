@@ -1571,14 +1571,15 @@ def cmd_load(rt: ContainerRuntime, store: Store, args):
             die_error("load: not a docker-archive (manifest.json missing)")
         for entry in manifest:
             cfg_inner = json.load(tf.extractfile(entry["Config"]))
-            rootfs = tempfile.mkdtemp(prefix="podwisp-load-")
-            for layer in entry.get("Layers") or []:
-                lf = tf.extractfile(layer)
-                if lf is None:
-                    die_error(f"load: layer {layer} missing in archive")
-                store._apply_tar_stream(lf, rootfs)
-            img_id = store.create_image(rootfs, cfg_inner)
-            shutil.rmtree(rootfs, ignore_errors=True)
+
+            def _apply(rootfs, _entry=entry):
+                for layer in _entry.get("Layers") or []:
+                    lf = tf.extractfile(layer)
+                    if lf is None:
+                        die_error(f"load: layer {layer} missing in archive")
+                    store._apply_tar_stream(lf, rootfs)
+
+            img_id = store.create_image_from_tar(_apply, cfg_inner)
             tags = entry.get("RepoTags") or []
             for tag in tags:
                 store.write_ref(tag, img_id)
@@ -1611,11 +1612,11 @@ def cmd_import(rt: ContainerRuntime, store: Store, args):
            "rootfs": {"type": "layers", "diff_ids": ["sha256:" + layer_hex]},
            "history": [{"created": "1970-01-01T00:00:00Z",
                         "created_by": "podwisp import"}]}
-    rootfs = tempfile.mkdtemp(prefix="podwisp-import-")
-    with open(src, "rb") as f:
-        store._apply_tar_stream(f, rootfs)
-    img_id = store.create_image(rootfs, cfg)
-    shutil.rmtree(rootfs, ignore_errors=True)
+    def _apply(rootfs):
+        with open(src, "rb") as f:
+            store._apply_tar_stream(f, rootfs)
+
+    img_id = store.create_image_from_tar(_apply, cfg)
     if ref:
         store.write_ref(ref, img_id)
     print(img_id)
@@ -1653,15 +1654,18 @@ def cmd_commit(rt: ContainerRuntime, store: Store, args):
         except OSError:
             inner = {}
     cfg = _docker_config(inner, ["sha256:" + layer_hex])
-    import shutil
-    import tempfile
-    rootfs = tempfile.mkdtemp(prefix="podwisp-commit-")
-    with open(tmp_tar, "rb") as f:
-        store._apply_tar_stream(f, rootfs)
-    os.unlink(tmp_tar)
-    os.unlink(tmp_tar + ".done")
-    img_id = store.create_image(rootfs, cfg)
-    shutil.rmtree(rootfs, ignore_errors=True)
+    def _apply(rootfs):
+        with open(tmp_tar, "rb") as f:
+            store._apply_tar_stream(f, rootfs)
+
+    try:
+        img_id = store.create_image_from_tar(_apply, cfg)
+    finally:
+        for _p in (tmp_tar, tmp_tar + ".done"):
+            try:
+                os.unlink(_p)
+            except OSError:
+                pass
     if ref:
         store.write_ref(ref, img_id)
         print(f"Successfully tagged {ref}")

@@ -462,47 +462,24 @@ class Store:
                     out[fn] = self.read_ref_file(path)
         return out
 
-    def create_image(self, rootfs_src: str, cfg: dict, image_id: str = None) -> str:
-        """Commit a rootfs tree + OCI config as an internal image.
+    @staticmethod
+    def image_id_for_cfg(cfg: dict) -> str:
+        body = json.dumps(cfg, sort_keys=True).encode()
+        return "sha256:" + hashlib.sha256(body).hexdigest()
 
-        Shared by build (_commit), load and commit: tmp dir with a unique
-        suffix (thread-safe), reflink copy, wrapped {"config": cfg} shape.
-        When image_id is None it is derived as sha256 of the config JSON.
-        """
-        import uuid
-        if image_id is None:
-            body = json.dumps(cfg, sort_keys=True).encode()
-            image_id = "sha256:" + hashlib.sha256(body).hexdigest()
-        img_dir = self.image_dir(image_id)
-        if os.path.isdir(os.path.join(img_dir, "rootfs")):
-            return image_id
-        tmp = img_dir + ".tmp." + uuid.uuid4().hex
-        raced = False
+    def _commit_tmp_image(self, tmp: str, img_dir: str, cfg: dict,
+                          image_id: str) -> bool:
+        """Atomically rename a staged image dir into place. Returns True
+        when another process won the race (target rootfs already there)."""
         try:
-            copy_tree_fast(rootfs_src, os.path.join(tmp, "rootfs"))
-            atomic_write_bytes(os.path.join(tmp, "config.json"),
-                               json.dumps({"config": cfg}).encode())
-            atomic_write_bytes(os.path.join(tmp, "manifest.json"),
-                               b'{"podwispBuilt": true}')
-            try:
-                os.replace(tmp, img_dir)
-            except OSError:
-                # lost a race with another process committing the same
-                # image_id: treat an existing rootfs as a cache hit
-                if os.path.isdir(os.path.join(img_dir, "rootfs")):
-                    raced = True
-                    shutil.rmtree(tmp, ignore_errors=True)
-                else:
-                    raise
-        except BaseException:
-            shutil.rmtree(tmp, ignore_errors=True)
+            os.replace(tmp, img_dir)
+        except OSError:
+            if os.path.isdir(os.path.join(img_dir, "rootfs")):
+                shutil.rmtree(tmp, ignore_errors=True)
+                with self._cfg_lock:
+                    self._cfg_cache.pop(image_id, None)
+                return True
             raise
-        if raced:
-            # winner's config is on disk; do not cache our losing cfg
-            with self._cfg_lock:
-                self._cfg_cache.pop(image_id, None)
-            return image_id
-        # refresh the config cache for the just-committed image
         cfg_path = os.path.join(img_dir, "config.json")
         try:
             st = os.stat(cfg_path)
@@ -512,6 +489,58 @@ class Store:
                     {"config": copy.deepcopy(cfg)})
         except OSError:
             pass
+        return False
+
+    def _stage_image(self, tmp: str, cfg: dict):
+        atomic_write_bytes(os.path.join(tmp, "config.json"),
+                           json.dumps({"config": cfg}).encode())
+        atomic_write_bytes(os.path.join(tmp, "manifest.json"),
+                           b'{"podwispBuilt": true}')
+
+    def create_image(self, rootfs_src: str, cfg: dict, image_id: str = None) -> str:
+        """Commit a rootfs tree + OCI config as an internal image.
+
+        Shared by build (_commit), load and commit: tmp dir with a unique
+        suffix (thread-safe), reflink copy, wrapped {"config": cfg} shape.
+        When image_id is None it is derived as sha256 of the config JSON.
+        """
+        import uuid
+        if image_id is None:
+            image_id = self.image_id_for_cfg(cfg)
+        img_dir = self.image_dir(image_id)
+        if os.path.isdir(os.path.join(img_dir, "rootfs")):
+            return image_id
+        tmp = img_dir + ".tmp." + uuid.uuid4().hex
+        try:
+            copy_tree_fast(rootfs_src, os.path.join(tmp, "rootfs"))
+            self._stage_image(tmp, cfg)
+        except BaseException:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        self._commit_tmp_image(tmp, img_dir, cfg, image_id)
+        return image_id
+
+    def create_image_from_tar(self, apply_fn, cfg: dict,
+                              image_id: str = None) -> str:
+        """Like create_image but unpack via apply_fn(rootfs) directly into
+        the staged image dir — no intermediate temp rootfs + copy.
+        apply_fn is not called when the image already exists."""
+        import uuid
+        if image_id is None:
+            image_id = self.image_id_for_cfg(cfg)
+        img_dir = self.image_dir(image_id)
+        if os.path.isdir(os.path.join(img_dir, "rootfs")):
+            return image_id
+        tmp = img_dir + ".tmp." + uuid.uuid4().hex
+        try:
+            rootfs = os.path.join(tmp, "rootfs")
+            os.makedirs(rootfs)
+            apply_fn(rootfs)
+            self._stage_image(tmp, cfg)
+        except BaseException:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        self._commit_tmp_image(tmp, img_dir, cfg, image_id)
         return image_id
 
     def resolve(self, ref_str: str):
