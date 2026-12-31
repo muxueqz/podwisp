@@ -21,6 +21,8 @@ import os
 import shutil
 import subprocess
 
+from lib.util import wait_until
+
 # Overlay mounting needs user+mount ns; non-host networks additionally need net ns
 _KEEPER_UNSHARE = ["unshare", "--user", "--map-root-user", "--mount", "--net"]
 
@@ -139,21 +141,17 @@ def start_nsd(run_root: str) -> dict:
         else:
             subprocess.run([helper, str(pid), "0", str(uid), "1"], check=False)
         # wait until the map lands
-        deadline = time.time() + 5
-        while time.time() < deadline:
+        def _map_landed():
             try:
                 with open(f"/proc/{pid}/{map_file}") as f:
-                    if f.read().strip():
-                        break
+                    return bool(f.read().strip())
             except OSError:
-                pass
-            time.sleep(0.1)
+                return False
+        wait_until(_map_landed, 5, 0.1)
     # nsd serves commands only after it holds the fifo open (exec 3<>);
     # without this handshake, early fifo writes would be lost with the
     # pipe buffer when no reader fd exists
-    deadline = time.time() + 5
-    while time.time() < deadline and not os.path.exists(ready_file):
-        time.sleep(0.1)
+    wait_until(lambda: os.path.exists(ready_file), 5, 0.1)
     with open(pid_file, "w") as f:
         f.write(str(pid))
     return {"pid": pid, "fifo": fifo}
@@ -211,17 +209,20 @@ def start_keeper(run_root: str, name: str, ovl_opts: dict,
     if netavark_cmd:
         # netns comes from the child created inside nsd; poll for it
         pid_file = os.path.join(state, "netns.pid")
-        deadline = time.time() + 5
-        while time.time() < deadline:
+        _found = {}
+
+        def _netns_ready():
             try:
                 with open(pid_file) as f:
                     cpid = f.read().strip()
-                if cpid:
-                    netns = f"/proc/{cpid}/ns/net"
-                    break
             except OSError:
-                pass
-            time.sleep(0.1)
+                return False
+            if cpid:
+                _found["netns"] = f"/proc/{cpid}/ns/net"
+                return True
+            return False
+        wait_until(_netns_ready, 5, 0.1)
+        netns = _found.get("netns", netns)
     return {
         "pid": nsd["pid"],
         "netns": netns,
@@ -265,15 +266,14 @@ def netns_joinable_from_nsd(run_root: str, pid_file: str) -> bool:
     except OSError:
         pass
     run_in_nsd(run_root, probe, log)
-    deadline = time.time() + 3
-    while time.time() < deadline:
+
+    def _joined():
         try:
-            if "JOIN-OK" in open(log).read():
-                return True
+            with open(log) as f:
+                return "JOIN-OK" in f.read()
         except OSError:
-            pass
-        time.sleep(0.1)
-    return False
+            return False
+    return wait_until(_joined, 3, 0.1)
 
 
 def refresh_aardvark(run_root: str, netname: str, entries, port: int = 53,
@@ -347,36 +347,44 @@ def refresh_aardvark(run_root: str, netname: str, entries, port: int = 53,
                 ">/dev/null 2>&1 &\n"
                 "wait\n")
     run_in_nsd(run_root, script, os.path.join(state, "aardvark.log"))
-    deadline = time.time() + 2.5
-    while time.time() < deadline:
+    _pid = {}
+
+    def _aardvark_up():
         try:
             with open(pid_file) as f:
-                pid = int(f.read().strip())
-            fd = os.open(f"/proc/{pid}/ns/net", os.O_RDONLY)
+                cand = int(f.read().strip())
+            fd = os.open(f"/proc/{cand}/ns/net", os.O_RDONLY)
             os.close(fd)
-            os.kill(pid, 0)
-            break
+            os.kill(cand, 0)
         except (OSError, ValueError):
-            time.sleep(0.1)
-            pid = None
+            _pid["v"] = None
+            return False
+        _pid["v"] = cand
+        return True
+    wait_until(_aardvark_up, 2.5, 0.1)
+    pid = _pid.get("v")
     if pid:
         # Grace liveness confirmation: when aardvark's child fails, the main
         # process exits ~2s later and leaves a zombie whose
         # /proc/<pid>/ns/net makes container setns fail with EPERM; trust
         # the pid only if it survives the grace period — poll so a dead or
         # zombie pid fails fast instead of always sleeping the full grace
-        grace_deadline = time.monotonic() + 2.5
-        while time.monotonic() < grace_deadline:
+        _dead = {}
+
+        def _aardvark_died():
             try:
                 with open(f"/proc/{pid}/stat") as f:
                     if f.read().rsplit(") ", 1)[-1].split(" ", 1)[0] == "Z":
-                        pid = None
-                        break
+                        _dead["v"] = True
+                        return True
                 os.kill(pid, 0)
             except (OSError, ValueError, IndexError):
-                pid = None
-                break
-            time.sleep(0.1)
+                _dead["v"] = True
+                return True
+            return False
+        wait_until(_aardvark_died, 2.5, 0.1)
+        if _dead.get("v"):
+            pid = None
     if pid:
         return {"netns": f"/proc/{pid}/ns/net", "pid": pid, "impl": "aardvark"}
     raise NetworkError(
@@ -386,13 +394,8 @@ def refresh_aardvark(run_root: str, netname: str, entries, port: int = 53,
 
 
 def wait_netns_ready(netns_path: str, timeout: float = 3.0) -> bool:
-    import time
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if os.path.exists(netns_path):
-            return True
-        time.sleep(0.1)
-    return os.path.exists(netns_path)
+    return wait_until(lambda: os.path.exists(netns_path), timeout, 0.1) \
+        or os.path.exists(netns_path)
 
 
 def pasta_attach(netns: str, userns: str, ports: list, log_path: str = None):
