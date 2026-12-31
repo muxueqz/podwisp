@@ -7,12 +7,12 @@ name = "podwisp"
 version = "0.1.0"
 description = "A lightweight, daemonless alternative to Docker and Podman: pluggable OCI runtime backend and a Docker Engine API over unix socket"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 
 [project.scripts]
 podwisp = "podwisp:main"
 
 [tool.setuptools]
-py-modules = ["podwisp"]
-packages = ["podwisp_lib"]
+py-modules = ["podwisp", "podwisp_serve"]
+packages = ["lib"]

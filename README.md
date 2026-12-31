@@ -26,7 +26,7 @@ podman-compose --podman-path ./podwisp -f compose.yaml up
 
 ## Installation
 
-Single-file release (a zipapp — only needs Python 3.9+ on the target machine):
+Single-file release (a zipapp — only needs Python 3.11+ on the target machine):
 
 ```sh
 # download from GitHub Releases, then

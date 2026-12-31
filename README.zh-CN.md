@@ -25,7 +25,7 @@ podman-compose --podman-path ./podwisp -f compose.yaml up
 
 ## 安装
 
-单文件发布（zipapp 格式，目标机只需 Python 3.9+）：
+单文件发布（zipapp 格式，目标机只需 Python 3.11+）：
 
 ```sh
 # 从 GitHub Releases 下载后

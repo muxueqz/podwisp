@@ -2,7 +2,7 @@
 """Build a single-file release of podwisp.
 
 Packages the CLI entry point and the lib/ modules into one executable
-zipapp (PEP 441): dist/podwisp. The target machine only needs Python 3.9+.
+zipapp (PEP 441): dist/podwisp. The target machine only needs Python 3.11+.
 
 Usage:
     python3 build.py
