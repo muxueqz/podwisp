@@ -1558,15 +1558,40 @@ def _tar_rootfs(rootfs: str):
     import tarfile
     import tempfile
     fd, tmp = tempfile.mkstemp(prefix="podwisp-layer-", suffix=".tar")
-    os.close(fd)
-    with tarfile.open(tmp, "w") as tf:
-        for entry in sorted(os.listdir(rootfs)):
-            tf.add(os.path.join(rootfs, entry), arcname=entry)
-    h = hashlib.sha256()
-    with open(tmp, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return tmp, h.hexdigest()
+
+    class _HashingWriter:
+        """File wrapper hashing every chunk tarfile writes, so the layer
+        digest is computed in the same pass (no second read of the tar)."""
+
+        def __init__(self, raw):
+            self._raw = raw
+            self._h = hashlib.sha256()
+
+        def write(self, data):
+            self._h.update(data)
+            return self._raw.write(data)
+
+        def tell(self):
+            return self._raw.tell()
+
+        def seek(self, *a):
+            return self._raw.seek(*a)
+
+        def flush(self):
+            return self._raw.flush()
+
+        def close(self):  # tarfile must not close the caller's file
+            pass
+
+        def __getattr__(self, name):
+            return getattr(self._raw, name)
+
+    with os.fdopen(fd, "wb") as raw:
+        hw = _HashingWriter(raw)
+        with tarfile.open(fileobj=hw, mode="w") as tf:
+            for entry in sorted(os.listdir(rootfs)):
+                tf.add(os.path.join(rootfs, entry), arcname=entry)
+    return tmp, hw._h.hexdigest()
 
 
 def _overlay_tar(rt: ContainerRuntime, store: Store, meta: dict,

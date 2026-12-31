@@ -718,3 +718,32 @@ class TestStreamingBlobFetch(unittest.TestCase):
             self.assertEqual(f.read(), cfg_bytes)
         self.assertEqual(store.read_ref_file(store.ref_path("example.com/img:latest")),
                          cfg_digest)
+
+
+class TestTarRootfs(unittest.TestCase):
+    def test_digest_matches_file_and_contents(self):
+        import tarfile as _tf
+        root = tempfile.mkdtemp(dir=_test_tmp())
+        long_dir = os.path.join(root, "a" * 60)
+        os.makedirs(long_dir)
+        with open(os.path.join(long_dir, "f.txt"), "w") as f:
+            f.write("hello")
+        with open(os.path.join(root, "small.txt"), "w") as f:
+            f.write("x")
+        path, digest = podwisp._tar_rootfs(root)
+        self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
+        with open(path, "rb") as f:
+            self.assertEqual(hashlib.sha256(f.read()).hexdigest(), digest)
+        with _tf.open(path) as tf:
+            self.assertEqual(tf.getnames(),
+                             ["a" * 60, "a" * 60 + "/f.txt", "small.txt"])
+
+    def test_empty_rootfs(self):
+        import tarfile as _tf
+        root = tempfile.mkdtemp(dir=_test_tmp())
+        path, digest = podwisp._tar_rootfs(root)
+        self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
+        with open(path, "rb") as f:
+            self.assertEqual(hashlib.sha256(f.read()).hexdigest(), digest)
+        with _tf.open(path) as tf:
+            self.assertEqual(tf.getnames(), [])
