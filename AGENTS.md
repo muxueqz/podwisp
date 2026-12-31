@@ -18,7 +18,7 @@
 - `lib/cliutil.py`：die/die_error/die_usage、组子命令分发、统一 flag 解析（`_parse_simple_flags`）、帮助/用法表
 - `lib/engine.py`：CLI 与 serve 共用的只读模型（inspect/list/模板渲染）+ 生命周期写操作（start/stop/restart/wait/remove）
 - `lib/state.py`：containers.json 唯一真相与唯一写入方（原子写、flock、可重入事务、按 stat 缓存）
-- `lib/runtime/` 包：OCI 运行时（`core` 状态/查询、`lifecycle` 生命周期、`exec` chroot 执行、`oci` spec 构造、`netops` 网络编排）；`lib/store/` 包：`core` 本地镜像/ref/卷、`registry` pull/auth、`reference` 引用解析、`tarstream` 流式解包；`lib/net/` 包：`nsd`、`aardvark`、`backends`(netavark/CNI)、`config`；`lib/build.py`：Dockerfile 解释器
+- `lib/runtime/` 包：OCI 运行时（`core` 状态/查询、`lifecycle` 生命周期、`exec` chroot 执行、`oci` spec 构造、`netops` 网络编排）；`lib/store/` 包：`core` 本地镜像/ref/卷、`registry` pull/auth、`reference` 引用解析、`tarstream` 流式解包；`lib/net/` 包：`nsd`、`aardvark`、`backends`(netavark/CNI)、`config`、`ports`(端口映射/网络包装)；`lib/build.py`：Dockerfile 解释器
 - `lib/config.py`：config.toml 单次缓存读、run_root 解析、proxy 设置（三者同源）
 - `podwisp_serve.py`：Docker Engine API 兼容接口；状态挂在 `UnixHTTPServer` 实例上，不要用类属性
 
