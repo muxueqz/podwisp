@@ -1563,7 +1563,7 @@ class TestCommitSinglePass(unittest.TestCase):
         import io
         import tarfile as _tf
         import types as _types
-        from lib.commands import image as img_mod
+        from lib.commands import image_transfer as img_mod
         tmp = tempfile.mkdtemp(dir=_test_tmp())
         store = Store(tmp)
         rootfs = os.path.join(tmp, "root"); os.makedirs(rootfs)
