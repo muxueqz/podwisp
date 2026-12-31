@@ -1191,3 +1191,52 @@ class TestBuildMetadataOnly(unittest.TestCase):
         self.assertIn("BAZ=1", store.image_config(final)["config"]["Env"])
         leftovers = [d for d in os.listdir(store.images) if ".tmp." in d]
         self.assertEqual(leftovers, [])
+
+
+class TestPullAuthFlow(unittest.TestCase):
+    def _resp(self, data, ctype="application/vnd.oci.image.manifest.v1+json"):
+        r = _FakeHTTPResponse(data)
+        r.headers = {"Content-Type": ctype}
+        return r
+
+    def test_bearer_retry_no_probe_request(self):
+        import lib.store as sm
+        import urllib.error as ue
+        store = Store(tempfile.mkdtemp(dir=_test_tmp()))
+        store._candidate_hosts = lambda ref: ["https://reg.example"]
+        calls = []
+
+        def fake_http(url, headers=None, **kw):
+            calls.append((url, dict(headers or {})))
+            if "/token?" in url:
+                return self._resp(b'{"token": "tok123"}')
+            if headers and headers.get("Authorization") == "Bearer tok123":
+                return self._resp(b'{"manifest": true}')
+            raise ue.HTTPError(url, 401, "unauthorized", {
+                "WWW-Authenticate": 'Bearer realm="https://auth.example/token",service="svc"'}, None)
+
+        with mock.patch.object(sm, "_http", side_effect=fake_http):
+            data, ctype, headers, base = store._pull_manifest(
+                sm.Reference("reg.example/img:v1"))
+        self.assertEqual(data, b'{"manifest": true}')
+        manifest_calls = [u for u, _ in calls if "/manifests/" in u]
+        self.assertEqual(len(manifest_calls), 2)  # direct + one authed retry
+        self.assertTrue(all("manifests/latest" not in u for u in manifest_calls))
+        self.assertEqual(headers["Authorization"], "Bearer tok123")
+
+    def test_authfile_basic_sent_upfront(self):
+        import lib.store as sm
+        store = Store(tempfile.mkdtemp(dir=_test_tmp()))
+        store._candidate_hosts = lambda ref: ["https://reg.example"]
+        with open(os.path.join(store.root, "auth.json"), "w") as f:
+            json.dump({"auths": {"reg.example": {"auth": "dXNlcjpwYXNz"}}}, f)
+        seen = []
+
+        def fake_http(url, headers=None, **kw):
+            seen.append(dict(headers or {}))
+            return self._resp(b'{"manifest": true}')
+
+        with mock.patch.object(sm, "_http", side_effect=fake_http):
+            data, _, headers, _ = store._pull_manifest(sm.Reference("reg.example/img:v1"))
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(headers["Authorization"], "Basic dXNlcjpwYXNz")

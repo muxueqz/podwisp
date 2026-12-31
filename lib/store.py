@@ -148,64 +148,78 @@ class Store:
         base, _ = ref.auth_scope()
         return [base]
 
-    def _auth_token(self, base: str, ref: Reference, headers: dict):
-        """Handle the 401 WWW-Authenticate flow; sets Authorization on success."""
+    def _authfile_auth(self, base: str):
+        """Basic auth value from the login authfile for this registry
+        base URL (keys matched as substrings), or None."""
+        af = os.environ.get("PODWISP_AUTHFILE") or os.path.join(
+            self.root, "auth.json")
         try:
-            _http(f"{base}/v2/{ref.repo_api}/manifests/latest", headers)
-            return True
-        except urllib.error.HTTPError as e:
-            if e.code != 401:
-                return False
-            # Authfile credentials (written by `podwisp login`) take
-            # precedence over the anonymous Bearer flow; keys are matched as
-            # substrings of the base URL (e.g. "docker.io" matches
-            # https://index.docker.io).
-            af = os.environ.get("PODWISP_AUTHFILE") or os.path.join(
-                self.root, "auth.json")
-            try:
-                with open(af) as f:
-                    auths = (json.load(f).get("auths") or {})
-            except (OSError, ValueError):
-                auths = {}
-            for host, ent in auths.items():
-                if host in base and ent.get("auth"):
-                    headers["Authorization"] = "Basic " + ent["auth"]
-                    return True
-            www = e.headers.get("WWW-Authenticate", "")
-            # Example: Bearer realm="https://auth.docker.io/token",service="registry.docker.io",...
-            import re
-            m_realm = re.search(r'realm="([^"]+)"', www)
-            m_service = re.search(r'service="([^"]+)"', www)
-            realm = m_realm.group(1) if m_realm else "https://auth.docker.io/token"
-            service = m_service.group(1) if m_service else "registry.docker.io"
-            scope = f"repository:{ref.repo_api}:pull"
-            tok_url = f"{realm}?service={service}&scope={scope}"
-            try:
-                with _http(tok_url) as r:
-                    token = json.load(r).get("token")
-            except (urllib.error.URLError, ValueError):
-                return False
-            headers["Authorization"] = f"Bearer {token}"
-            return True
+            with open(af) as f:
+                auths = (json.load(f).get("auths") or {})
+        except (OSError, ValueError):
+            auths = {}
+        for host, ent in auths.items():
+            if host in base and ent.get("auth"):
+                return "Basic " + ent["auth"]
+        return None
+
+    def _apply_bearer(self, error, ref: Reference, headers: dict) -> bool:
+        """Given a 401 HTTPError, fetch a Bearer token per its
+        WWW-Authenticate challenge and set Authorization."""
+        import re
+        www = error.headers.get("WWW-Authenticate", "") \
+            if getattr(error, "headers", None) else ""
+        m_realm = re.search(r'realm="([^"]+)"', www)
+        m_service = re.search(r'service="([^"]+)"', www)
+        realm = m_realm.group(1) if m_realm else "https://auth.docker.io/token"
+        service = m_service.group(1) if m_service else "registry.docker.io"
+        scope = f"repository:{ref.repo_api}:pull"
+        tok_url = f"{realm}?service={service}&scope={scope}"
+        try:
+            with _http(tok_url) as r:
+                token = json.load(r).get("token")
+        except (urllib.error.URLError, ValueError):
+            return False
+        if not token:
+            return False
+        headers["Authorization"] = "Bearer " + token
+        return True
 
     def _pull_manifest(self, ref: Reference):
+        """Fetch the manifest: one direct request first (authfile Basic
+        when available), a single Bearer-token retry on 401 — no more
+        throwaway manifests/latest probe request. Network errors retry
+        up to 3 attempts per host."""
         import time
         last_err = None
         for base in self._candidate_hosts(ref):
-            for attempt in range(3):  # retry on network flakiness
-                headers = {"Accept": ACCEPT}
+            headers = {"Accept": ACCEPT}
+            basic = self._authfile_auth(base)
+            if basic:
+                headers["Authorization"] = basic
+            url = f"{base}/v2/{ref.repo_api}/manifests/{ref.digest or ref.tag}"
+            attempt = 0
+            bearer_tried = False
+            while attempt < 3:
                 try:
-                    self._auth_token(base, ref, headers)
-                    url = f"{base}/v2/{ref.repo_api}/manifests/{ref.digest or ref.tag}"
                     with _http(url, headers) as r:
                         data = r.read()
                         ctypes = r.headers.get("Content-Type", "")
                     return data, ctypes, headers, base
-                except (OSError, http.client.HTTPException) as e:
-                    # Network-class errors (URLError/RemoteDisconnected
-                    # etc.) go through the retry loop
+                except urllib.error.HTTPError as e:
+                    if e.code == 401 and not basic and not bearer_tried:
+                        bearer_tried = True
+                        if self._apply_bearer(e, ref, headers):
+                            continue  # immediate retry, does not burn an attempt
                     last_err = e
-                    time.sleep(1 + attempt)
+                    attempt += 1
+                    if attempt < 3:
+                        time.sleep(attempt)
+                except (OSError, http.client.HTTPException) as e:
+                    last_err = e
+                    attempt += 1
+                    if attempt < 3:
+                        time.sleep(attempt)
         raise RegistryError(f"pull manifest {ref.original}: all hosts failed ({last_err})")
 
     def _fetch_blob_to_path(self, ref: Reference, digest: str, headers, dest: str):
