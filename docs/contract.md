@@ -74,6 +74,14 @@ Source: analysis of containers/podman-compose v1.6.0 (5913 lines).
   setup needs setns into the container netns (denied in nested sandboxes) and
   falls back to the shared-netns path.
 
+## Tests
+
+- `sh tests/run.sh` — unit tests for the pure helpers (no containers or
+  network needed): `expand_vars` (plain/braced/`${VAR:-}`/`${VAR-}`),
+  `parse_dockerfile` (continuations, comments, BuildKit heredoc consumption),
+  `_parse_network_opts` (podman option syntax), `parse_run_args` (flags +
+  auto-generated names) and the authfile read/write round-trip.
+
 ## Pod model
 
 podman-compose creates a project pod by default (`pod create` + `--pod=`
