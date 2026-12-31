@@ -66,7 +66,7 @@ class TestRuntimeStateBugs(unittest.TestCase):
         self.rt.status = lambda name: "created"  # never running
 
     def test_set_network_persists(self):
-        self.rt.refresh_dns_all = lambda netname=None: None
+        self.rt.refresh_dns_all = lambda netname=None, networks="all": None
         self.rt.set_network("web", "demo")
         self.assertEqual(self.rt.state.load()["web"]["network"], "demo")
         with open(self.rt._meta_path("web")) as f:

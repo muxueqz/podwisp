@@ -158,6 +158,12 @@ class ContainerRuntime:
             if meta.get("network", "host") != "host" or cname not in running:
                 continue
             entries.append(("127.0.0.1", [cname] + list(meta.get("aliases") or [])))
+        sig = tuple((cname, tuple(ns)) for _ip, ns in entries
+                    for cname in ns[:1]) + tuple(
+            (ip, tuple(ns)) for ip, ns in entries)
+        if getattr(self, "_hosts_sig", None) == sig:
+            return  # same running host entries as last refresh in-process
+        self._hosts_sig = sig
         begin = "# podwisp-dns-begin"
         end = "# podwisp-dns-end"
         for cname, meta in ctrs.items():
@@ -195,7 +201,12 @@ class ContainerRuntime:
         sources) -> one config file per network, hot-reloaded via SIGHUP.
         The netavark path maintains its own config on every setup."""
         nets = net.load_networks(self.run_root)
-        targets = [netname] if netname else list(nets)
+        if netname is None:
+            targets = list(nets)
+        elif isinstance(netname, (list, tuple, set)):
+            targets = list(netname)
+        else:
+            targets = [netname]
         if ctrs is None:
             ctrs = self._load_containers()
         # merge bundle metas not yet in containers.json (one directory scan)
@@ -226,13 +237,19 @@ class ContainerRuntime:
                        if meta.get("network") == nname and cname in running]
             net.refresh_aardvark(self.run_root, nname, entries)
 
-    def refresh_dns_all(self, netname: str = None):
+    def refresh_dns_all(self, netname=None, networks="all"):
         """One snapshot + one status sweep feeding both DNS refreshes
         (previously each reloaded containers.json and re-ran crun state
-        for every container)."""
+        for every container). networks: "all" (default), a network name
+        or list of names to refresh, or None for hosts-only."""
         ctrs = self._load_containers()
         running = self._running_set(ctrs)
-        self.refresh_network_dns(netname, ctrs=dict(ctrs), running=running)
+        if networks == "all":
+            targets = netname
+        else:
+            targets = networks
+        if targets is not None:
+            self.refresh_network_dns(targets, ctrs=dict(ctrs), running=running)
         self.refresh_hosts_files(ctrs, running)
 
     def get(self, name: str, ctrs=None):
@@ -653,7 +670,8 @@ class ContainerRuntime:
         except KeyError:
             shutil.rmtree(bundle, ignore_errors=True)
             raise RuntimeError_(f"container {name} already exists")
-        self.refresh_dns_all(meta["network"] if meta.get("net_driver") == "shared" else None)
+        self.refresh_dns_all(networks=meta["network"]
+                              if meta.get("net_driver") == "shared" else None)
         return name
 
     def _crun_cmd(self, *cmd_args) -> list:
@@ -778,7 +796,8 @@ class ContainerRuntime:
         self.state.put_container(self.bundles, name, meta)
         # Refresh DNS once the new container is in place (a late-started
         # container becomes resolvable immediately)
-        self.refresh_dns_all(meta["network"] if meta.get("net_driver") == "shared" else None)
+        self.refresh_dns_all(networks=meta["network"]
+                              if meta.get("net_driver") == "shared" else None)
 
     def foreground_cmd(self, name: str) -> list:
         """Foreground run: returns the start command (host uses the unshare
@@ -854,7 +873,8 @@ class ContainerRuntime:
             shutil.rmtree(bundle, ignore_errors=True)
         # The shared-netns network's aardvark entries sync with the container
         # deletion; the hosts managed block is refreshed too
-        self.refresh_dns_all()
+        _net = _meta.get("network") if _meta else None
+        self.refresh_dns_all(networks=[_net] if _net and _net != "host" else None)
 
     def set_network(self, name: str, network: str):
         """network connect/disconnect (stopped containers only): update the
@@ -867,9 +887,11 @@ class ContainerRuntime:
             raise RuntimeError_(
                 f"cannot change network of running container: {name} "
                 f"(stop it first)")
+        _old_net = meta.get("network")
         meta["network"] = network
         self.state.put_container(self.bundles, name, meta)
-        self.refresh_dns_all()
+        _nets = sorted({n for n in (_old_net, network) if n and n != "host"})
+        self.refresh_dns_all(networks=_nets or None)
 
     def rename(self, old: str, new: str):
         """Rename a stopped container: sync the bundle dir, crun state and
