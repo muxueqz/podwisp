@@ -482,14 +482,8 @@ def cmd_rm(rt: ContainerRuntime, store: Store, args):
         else:
             names.append(a)
         i += 1
-    def _rm_one(name):
-        if force:
-            try:
-                rt.stop(name)
-            except Exception:
-                pass  # best-effort stop; delete below surfaces missing
-        rt.delete(name)
-    return _for_each_name(names, _rm_one)
+    return _for_each_name(
+        names, lambda n: engine.remove_container(rt, n, force=force))
 
 
 def _parse_timeout(cmd, value):
@@ -523,11 +517,7 @@ def cmd_stop(rt: ContainerRuntime, store: Store, args):
         i += 1
 
     def _stop_one(name):
-        if timeout is None:
-            rt.stop(name)
-        else:
-            rt.stop(name, timeout=timeout)
-        print(name)
+        print(engine.stop_container(rt, name, timeout=timeout))
     return _for_each_name(names, _stop_one)
 
 
@@ -547,12 +537,7 @@ def cmd_wait(rt: ContainerRuntime, store: Store, args):
         else:
             names.append(a)
         i += 1
-    def _wait_one(name):
-        rt.require(name)  # missing container: podman error, exit 125
-        wait_until(lambda: rt.status(name) != "running", timeout=86400,
-                   interval=0.5)
-        print(name)
-    return _for_each_name(names, _wait_one)
+    return _for_each_name(names, lambda n: print(engine.wait_container(rt, n)))
 
 
 def rel_time(ts: float) -> str:
@@ -819,10 +804,8 @@ def cmd_start(rt: ContainerRuntime, store: Store, args):
         if a.startswith("-") and a != "--":
             die_usage("start", f"Unknown option: {a}")
         names.append(a)
-    def _start_one(name):
-        rt.start(name)
-        print(name)
-    return _for_each_name(names, _start_one)
+    return _for_each_name(
+        names, lambda n: print(engine.start_container(rt, n)))
 
 
 def _normalize_signal(cmd, sig):
@@ -863,9 +846,8 @@ def cmd_kill(rt: ContainerRuntime, store: Store, args):
         i += 1
     sig = _normalize_signal("kill", sig)
 
-    def _kill_one(name):
-        rt.stop(name, sig)
-    return _for_each_name(names, _kill_one)
+    return _for_each_name(
+        names, lambda n: engine.stop_container(rt, n, signal=sig))
 
 
 def cmd_exec(rt: ContainerRuntime, store: Store, args):
@@ -1209,12 +1191,8 @@ def cmd_restart(rt: ContainerRuntime, store: Store, args):
         else:
             names.append(a)
         i += 1
-    def _restart_one(name):
-        rt.stop(name)
-        wait_until(lambda: rt.status(name) != "running", 15, 0.2)
-        rt.start(name)
-        print(name)
-    return _for_each_name(names, _restart_one)
+    return _for_each_name(
+        names, lambda n: print(engine.restart_container(rt, n)))
 
 
 def cmd_port(rt: ContainerRuntime, store: Store, args):

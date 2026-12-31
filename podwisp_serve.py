@@ -166,11 +166,11 @@ class ApiHandler(BaseHTTPRequestHandler):
         with self.runtime_lock():
             try:
                 if action == "start":
-                    self.runtime.start(name)
+                    engine.start_container(self.runtime, name)
                 elif action == "stop":
-                    self.runtime.stop(name, "TERM")
+                    engine.stop_container(self.runtime, name)
                 elif action == "kill":
-                    self.runtime.stop(name, "KILL")
+                    engine.stop_container(self.runtime, name, signal="KILL")
                 self._no_content()
             except NoSuchContainerError as e:
                 self._json(404, {"message": str(e)})
@@ -180,8 +180,7 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _container_rm(self, name):
         with self.runtime_lock():
             try:
-                self.runtime.stop(name, "TERM")
-                self.runtime.delete(name)
+                engine.remove_container(self.runtime, name, force=True)
                 self._no_content()
             except NoSuchContainerError as e:
                 self._json(404, {"message": str(e)})

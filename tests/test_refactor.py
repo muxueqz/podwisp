@@ -488,3 +488,32 @@ class TestContainerStateCache(unittest.TestCase):
         st.save({"a": {"name": "a"}})
         st.save({"a": {"name": "a"}, "b": {"name": "b"}})
         self.assertEqual(sorted(st.load()), ["a", "b"])
+
+
+class TestEngineLifecycle(unittest.TestCase):
+    def test_ops_use_canonical_name(self):
+        class FakeRT:
+            def __init__(self):
+                self.calls = []
+            def require(self, name):
+                if name == "web-id":
+                    return "web", {"name": "web"}
+                from lib.runtime import NoSuchContainerError
+                raise NoSuchContainerError(name)
+            def start(self, n): self.calls.append(("start", n))
+            def stop(self, n, sig="TERM", timeout=None):
+                self.calls.append(("stop", n, sig, timeout))
+            def delete(self, n): self.calls.append(("delete", n))
+            def status(self, n): return "stopped"
+
+        rt = FakeRT()
+        self.assertEqual(engine.start_container(rt, "web-id"), "web")
+        self.assertEqual(engine.stop_container(rt, "web-id", timeout=3), "web")
+        self.assertEqual(engine.restart_container(rt, "web-id"), "web")
+        self.assertEqual(engine.remove_container(rt, "web-id", force=True), "web")
+        self.assertEqual(rt.calls[0], ("start", "web"))
+        self.assertEqual(rt.calls[1], ("stop", "web", "TERM", 3))
+        self.assertIn(("delete", "web"), rt.calls)
+        from lib.runtime import NoSuchContainerError
+        with self.assertRaises(NoSuchContainerError):
+            engine.stop_container(rt, "ghost")

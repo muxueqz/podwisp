@@ -141,3 +141,58 @@ def inspect_container(rt, store, name):
                        **(meta.get("labels") or {})},
         },
     }
+
+
+# ---------- Lifecycle write ops (shared by CLI and serve) ----------
+# Each returns the canonical container name; raises
+# lib.runtime.NoSuchContainerError for missing containers. Presentation
+# (printing names, exit-code aggregation) stays in the adapters.
+
+def _canon_name(rt, name):
+    require = getattr(rt, "require", None)
+    if require is not None:
+        return require(name)[0]
+    return name
+
+
+def start_container(rt, name):
+    canon = _canon_name(rt, name)
+    rt.start(canon)
+    return canon
+
+
+def stop_container(rt, name, signal="TERM", timeout=None):
+    canon = _canon_name(rt, name)
+    if timeout is None:
+        rt.stop(canon, signal)
+    else:
+        rt.stop(canon, signal, timeout=timeout)
+    return canon
+
+
+def restart_container(rt, name, stop_timeout=15):
+    from lib.util import wait_until
+    canon = _canon_name(rt, name)
+    rt.stop(canon)
+    wait_until(lambda: rt.status(canon) != "running", stop_timeout, 0.2)
+    rt.start(canon)
+    return canon
+
+
+def wait_container(rt, name):
+    from lib.util import wait_until
+    canon = _canon_name(rt, name)
+    wait_until(lambda: rt.status(canon) != "running", timeout=86400,
+               interval=0.5)
+    return canon
+
+
+def remove_container(rt, name, force=False):
+    canon = _canon_name(rt, name)
+    if force:
+        try:
+            rt.stop(canon)
+        except Exception:
+            pass  # best-effort stop; delete below surfaces real errors
+    rt.delete(canon)
+    return canon
