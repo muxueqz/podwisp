@@ -459,3 +459,32 @@ class TestMissingObjectExitCodes(unittest.TestCase):
                     command="network", rest=["disconnect", "ghostnet", "web"]))
         self.assertEqual(cm.exception.code, 125)
         self.assertIn("unable to find network with name or ID ghostnet", err.getvalue())
+
+
+class TestContainerStateCache(unittest.TestCase):
+    def test_load_caches_but_returns_copies(self):
+        tmp = tempfile.mkdtemp()
+        st = ContainerState(tmp)
+        st.put("web", {"name": "web", "status": "created"})
+        a = st.load()
+        a["web"]["status"] = "MUTATED"
+        a["evil"] = {}
+        b = st.load()
+        self.assertEqual(b["web"]["status"], "created")  # cache unpoisoned
+        self.assertNotIn("evil", b)
+
+    def test_external_change_seen(self):
+        tmp = tempfile.mkdtemp()
+        st = ContainerState(tmp)
+        st.put("web", {"name": "web"})
+        # simulate another process writing containers.json directly
+        with open(st.path, "w") as f:
+            json.dump({"api": {"name": "api", "longer": True}}, f)
+        self.assertIn("api", st.load())
+
+    def test_save_refreshes_cache(self):
+        tmp = tempfile.mkdtemp()
+        st = ContainerState(tmp)
+        st.save({"a": {"name": "a"}})
+        st.save({"a": {"name": "a"}, "b": {"name": "b"}})
+        self.assertEqual(sorted(st.load()), ["a", "b"])
