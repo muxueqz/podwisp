@@ -551,6 +551,59 @@ def start_netns_holder(run_root: str, name: str) -> dict:
             "mntns": f"/proc/{proc.pid}/ns/mnt"}
 
 
+def _netavark_port_mapping(spec: str, as_int: bool, host_ip=None,
+                           with_range: bool = False) -> dict:
+    """One -p spec -> netavark port_mapping entry. Protocol comes from the
+    /proto suffix on the container side (previously both paths hardcoded
+    tcp, so udp publishes were wrong)."""
+    host, sep, cont = spec.rpartition(":")
+    if not sep:
+        host, cont = "", spec
+    proto = "tcp"
+    if "/" in cont:
+        cont, _, proto = cont.partition("/")
+    def val(v):
+        if not as_int:
+            return v
+        try:
+            return int(v)
+        except ValueError:
+            return v
+    m = {}
+    if host_ip is not None:
+        m["host_ip"] = host_ip
+    m["host_port"] = val(host)
+    m["container_port"] = val(cont)
+    m["protocol"] = proto.lower() or "tcp"
+    if with_range:
+        m["range"] = 1
+    return m
+
+
+def _netavark_request(net_cfg, container_name, netns, ports,
+                      int_ports=False, host_ip=None, with_range=False,
+                      extra=None) -> dict:
+    """The one netavark setup request shape (prepare in-keeper and the
+    direct setup invoker differ only in port typing/extra fields)."""
+    request = {
+        "name": net_cfg["name"],
+        "container_id": container_name,
+        "netns": netns,
+        "networks": {net_cfg["name"]: {
+            "interface_name": f"pod{container_name[:6]}"[:12],
+            "subnets": [{"subnet": net_cfg["subnet"],
+                         "gateway": net_cfg["gateway"]}],
+            "static_ips": None,
+        }},
+        "port_mappings": [_netavark_port_mapping(p, int_ports, host_ip,
+                                                  with_range)
+                          for p in ports or []],
+    }
+    if extra:
+        request.update(extra)
+    return request
+
+
 def netavark_prepare(net_cfg: dict, container_name: str, ports: list,
                      state_dir: str) -> str:
     """Write the netavark setup request and return the in-keeper shell
@@ -559,32 +612,10 @@ def netavark_prepare(net_cfg: dict, container_name: str, ports: list,
     The request's netns path is materialised inside the keeper (where the
     child netns pid is known) via the __NETNS_PID__ placeholder.
     """
-    def _int_or_str(v: str):
-        # netavark requires u16 integer ports; non-numeric values (dynamic
-        # ports etc.) are passed through as-is
-        try:
-            return int(v)
-        except ValueError:
-            return v
-
-    request = {
-        "name": net_cfg["name"],
-        "container_id": container_name,
-        "container_name": container_name,
-        "netns": "__NETNS_PID__",
-        "network_info": {},
-        "networks": {net_cfg["name"]: {
-            "interface_name": f"pod{container_name[:6]}"[:12],
-            "subnets": [{"subnet": net_cfg["subnet"], "gateway": net_cfg["gateway"]}],
-            "static_ips": None,
-        }},
-        "port_mappings": [{"host_ip": "",
-                           "host_port": _int_or_str(p.split(":")[0]),
-                           "container_port": _int_or_str(p.split(":")[-1]),
-                           "protocol": "tcp",
-                           "range": 1}
-                          for p in ports or []],
-    }
+    request = _netavark_request(
+        net_cfg, container_name, "__NETNS_PID__", ports,
+        int_ports=True, host_ip="", with_range=True,
+        extra={"container_name": container_name, "network_info": {}})
     request_path = os.path.join(state_dir, "netavark-in.json")
     os.makedirs(state_dir, exist_ok=True)  # the caller may not have created netns/<name>/
     with open(request_path, "w") as f:
@@ -606,20 +637,8 @@ def netavark_setup(net_cfg: dict, holder: dict, container_name: str,
     parsed result JSON (contains the assigned address).
     """
     _ensure_binary("netavark")
-    request = {
-        "name": net_cfg["name"],
-        "container_id": container_name,
-        "netns": holder["netns"],
-        "networks": {net_cfg["name"]: {
-            "interface_name": f"pod{container_name[:6]}"[:12],
-            "subnets": [{"subnet": net_cfg["subnet"], "gateway": net_cfg["gateway"]}],
-            "static_ips": None,
-        }},
-        "port_mappings": [{"host_port": p.split(":")[0],
-                           "container_port": p.split(":")[-1],
-                           "protocol": "tcp"}
-                          for p in ports or []],
-    }
+    request = _netavark_request(net_cfg, container_name,
+                                holder["netns"], ports)
     request_path = os.path.join(holder.get("state") or
                                 os.path.dirname(holder["netns"]),
                                 "netavark-in.json")

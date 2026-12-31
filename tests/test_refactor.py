@@ -952,3 +952,46 @@ class TestConfigSingleRead(unittest.TestCase):
             self.assertEqual(self.cfgmod.resolve_run_root(), a)
         with mock.patch.dict(os.environ, {"PODWISP_RUN_ROOT": b}):
             self.assertEqual(self.cfgmod.resolve_run_root(), b)
+
+
+class TestNetavarkRequest(unittest.TestCase):
+    CFG = {"name": "demo", "subnet": "10.89.0.0/24", "gateway": "10.89.0.1"}
+
+    def test_prepare_request_shape(self):
+        from lib import net as net_mod
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        with mock.patch.object(net_mod, "_bin", lambda n: "/bin/" + n):
+            net_mod.netavark_prepare(self.CFG, "mycontainer", ["8080:80", "5353:53/udp"], tmp)
+        req = json.load(open(os.path.join(tmp, "netavark-in.json")))
+        self.assertEqual(req["netns"], "__NETNS_PID__")
+        self.assertEqual(req["container_name"], "mycontainer")
+        self.assertEqual(req["network_info"], {})
+        pm = req["port_mappings"]
+        self.assertEqual(pm[0], {"host_ip": "", "host_port": 8080,
+                                 "container_port": 80, "protocol": "tcp", "range": 1})
+        self.assertEqual(pm[1]["protocol"], "udp")
+        self.assertEqual(pm[1]["container_port"], 53)
+
+    def test_setup_request_shape(self):
+        from lib import net as net_mod
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        holder = {"netns": "/proc/42/ns/net", "state": tmp}
+        captured = {}
+
+        def fake_run(argv, capture_output=False, text=False):
+            captured["argv"] = argv
+            with open(argv[argv.index("-f") + 1]) as f:
+                captured["req"] = json.load(f)
+            return type("R", (), {"returncode": 0, "stdout": "{}", "stderr": ""})()
+
+        with mock.patch.object(net_mod, "_ensure_binary", lambda n: "/bin/" + n), \
+             mock.patch.object(net_mod, "_bin", lambda n: "/bin/" + n), \
+             mock.patch.object(net_mod.subprocess, "run", side_effect=fake_run):
+            out = net_mod.netavark_setup(self.CFG, holder, "mycontainer",
+                                         ["8080:80/udp"])
+        req = captured["req"]
+        self.assertEqual(req["netns"], "/proc/42/ns/net")
+        self.assertNotIn("container_name", req)
+        self.assertEqual(req["port_mappings"][0],
+                         {"host_port": "8080", "container_port": "80", "protocol": "udp"})
+        self.assertEqual(out, {})
