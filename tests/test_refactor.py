@@ -807,3 +807,41 @@ class TestAtomicWriteAndCreateRace(unittest.TestCase):
         self.assertEqual(store.image_config(img_id)["config"]["Env"], ["WINNER=1"])
         leftovers = [d for d in os.listdir(store.images) if ".tmp." in d]
         self.assertEqual(leftovers, [])
+
+
+class TestStateTransactions(unittest.TestCase):
+    def test_insert_container_conflict(self):
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        st = ContainerState(tmp)
+        bundles = os.path.join(tmp, "bundles"); os.makedirs(os.path.join(bundles, "web"))
+        st.insert_container(bundles, "web", {"name": "web", "v": 1})
+        with self.assertRaises(KeyError):
+            st.insert_container(bundles, "web", {"name": "web", "v": 2})
+        self.assertEqual(st.load()["web"]["v"], 1)
+        with open(os.path.join(bundles, "web", "meta.json")) as f:
+            self.assertEqual(json.load(f)["v"], 1)  # meta not clobbered
+
+    def test_put_and_update_container_write_both_files(self):
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        st = ContainerState(tmp)
+        bundles = os.path.join(tmp, "bundles"); os.makedirs(os.path.join(bundles, "web"))
+        st.put_container(bundles, "web", {"name": "web", "network": "host"})
+        st.update_container(bundles, "web",
+                            lambda m: {**m, "network": "demo"})
+        with open(os.path.join(bundles, "web", "meta.json")) as f:
+            self.assertEqual(json.load(f)["network"], "demo")
+        self.assertEqual(st.load()["web"]["network"], "demo")
+        with self.assertRaises(KeyError):
+            st.update_container(bundles, "ghost", lambda m: m)
+
+    def test_rename_entry_conflict_and_missing(self):
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        st = ContainerState(tmp)
+        st.put("a", {"name": "a"}); st.put("b", {"name": "b"})
+        with self.assertRaises(KeyError):
+            st.rename_entry("a", "b")
+        with self.assertRaises(KeyError):
+            st.rename_entry("ghost", "c")
+        renamed = st.rename_entry("a", "c")
+        self.assertEqual(renamed["name"], "c")
+        self.assertEqual(sorted(st.load()), ["b", "c"])

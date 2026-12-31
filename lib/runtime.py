@@ -636,11 +636,13 @@ class ContainerRuntime:
             "aliases": args.get("aliases") or [],
         }
         os.makedirs(bundle, exist_ok=True)
-        with open(self._meta_path(name), "w") as f:
-            json.dump(meta, f, indent=2)
         # Container DNS: host network uses the /etc/hosts managed block (the
         # group's running container names/aliases)
-        self.state.put(name, meta)
+        try:
+            self.state.insert_container(self.bundles, name, meta)
+        except KeyError:
+            shutil.rmtree(bundle, ignore_errors=True)
+            raise RuntimeError_(f"container {name} already exists")
         self.refresh_dns_all(meta["network"] if meta.get("net_driver") == "shared" else None)
         return name
 
@@ -762,7 +764,7 @@ class ContainerRuntime:
         if st not in ("running", "stopped"):
             raise RuntimeError_(f"start {name}: not running, see {log}")
         meta["status"] = "running"
-        self.state.put(name, meta)
+        self.state.put_container(self.bundles, name, meta)
         # Refresh DNS once the new container is in place (a late-started
         # container becomes resolvable immediately)
         self.refresh_dns_all(meta["network"] if meta.get("net_driver") == "shared" else None)
@@ -807,6 +809,8 @@ class ContainerRuntime:
         # The bundle, crun state and containers.json are all keyed by the
         # real name; a ps-shown hex id prefix must resolve first
         name, _meta = self.require(name)
+        self.state.remove(name)  # first: a crash mid-teardown leaves an
+        # orphan bundle (rediscoverable), not a ghost containers.json entry
         self._crun("delete", name, check=False)
         # A failed start leaves crun state dirs that make later runs fail
         # with "cannot open status file"
@@ -833,7 +837,6 @@ class ContainerRuntime:
                 pass
             subprocess.run(["umount", os.path.join(bundle, "rootfs")], capture_output=True)
             shutil.rmtree(bundle, ignore_errors=True)
-        self.state.remove(name)
         # The shared-netns network's aardvark entries sync with the container
         # deletion; the hosts managed block is refreshed too
         self.refresh_dns_all()
@@ -850,35 +853,44 @@ class ContainerRuntime:
                 f"cannot change network of running container: {name} "
                 f"(stop it first)")
         meta["network"] = network
-        self.state.put(name, meta)
-        with open(self._meta_path(name), "w") as f:
-            json.dump(meta, f, indent=2)
+        self.state.put_container(self.bundles, name, meta)
         self.refresh_dns_all()
 
     def rename(self, old: str, new: str):
         """Rename a stopped container: sync the bundle dir, crun state and
-        the state files."""
+        the state files. If moving the bundle fails after the state entry
+        was renamed, roll the entry back."""
         meta = self.get(old)
         if not meta:
             raise NoSuchContainerError(old)
         old = meta.get("name") or old
         if self.status(old) == "running":
             raise RuntimeError_(f"cannot rename running container: {old}")
-        def _rename_in(ctrs):
-            if new in ctrs:
+        try:
+            renamed = self.state.rename_entry(old, new)
+        except KeyError as e:
+            if e.args and e.args[0] == new:
                 raise RuntimeError_(f"container name already in use: {new}")
-            renamed = dict(meta)
-            renamed["name"] = new
-            ctrs.pop(old, None)
-            ctrs[new] = renamed
-            return renamed
-        meta = self.state.update(_rename_in)
+            raise NoSuchContainerError(old)
         old_bundle = os.path.join(self.bundles, old)
         new_bundle = os.path.join(self.bundles, new)
-        if os.path.isdir(old_bundle):
-            os.rename(old_bundle, new_bundle)
-        with open(self._meta_path(new), "w") as f:
-            json.dump(meta, f, indent=2)
+        moved = False
+        try:
+            if os.path.isdir(old_bundle):
+                os.rename(old_bundle, new_bundle)
+                moved = True
+            self.state.write_meta(self.bundles, new, renamed)
+        except OSError as e:
+            if moved:
+                try:
+                    os.rename(new_bundle, old_bundle)
+                except OSError:
+                    pass
+            try:
+                self.state.rename_entry(new, old)
+            except Exception:
+                pass
+            raise RuntimeError_(f"rename {old} -> {new} failed: {e}")
         old_state = os.path.join(self.run_root, "crun-root", old)
         if os.path.isdir(old_state):
             try:
