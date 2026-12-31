@@ -873,8 +873,8 @@ class TestShellQuoting(unittest.TestCase):
             with open(script_path) as f:
                 captured["script"] = f.read()
 
-        with mock.patch.object(net_mod, "start_nsd", return_value={"pid": 4242}), \
-             mock.patch.object(net_mod, "run_in_nsd", side_effect=fake_run):
+        with mock.patch("lib.net.nsd.start_nsd", return_value={"pid": 4242}), \
+             mock.patch("lib.net.nsd.run_in_nsd", side_effect=fake_run):
             net_mod.start_keeper(run_root, "web", {
                 "lower": "/img dir/rootfs", "upper": "/up per",
                 "work": "/work dir", "merged": "/merged dir"})
@@ -951,7 +951,8 @@ class TestNetavarkRequest(unittest.TestCase):
     def test_prepare_request_shape(self):
         from lib import net as net_mod
         tmp = tempfile.mkdtemp(dir=_test_tmp())
-        with mock.patch.object(net_mod, "_bin", lambda n: "/bin/" + n):
+        import lib.net.backends as backends
+        with mock.patch.object(backends, "_bin", lambda n: "/bin/" + n):
             net_mod.netavark_prepare(self.CFG, "mycontainer", ["8080:80", "5353:53/udp"], tmp)
         with open(os.path.join(tmp, "netavark-in.json")) as f:
             req = json.load(f)
@@ -976,9 +977,10 @@ class TestNetavarkRequest(unittest.TestCase):
                 captured["req"] = json.load(f)
             return type("R", (), {"returncode": 0, "stdout": "{}", "stderr": ""})()
 
-        with mock.patch.object(net_mod, "_ensure_binary", lambda n: "/bin/" + n), \
-             mock.patch.object(net_mod, "_bin", lambda n: "/bin/" + n), \
-             mock.patch.object(net_mod.subprocess, "run", side_effect=fake_run):
+        import lib.net.backends as backends
+        with mock.patch.object(backends, "_ensure_binary", lambda n: "/bin/" + n), \
+             mock.patch.object(backends, "_bin", lambda n: "/bin/" + n), \
+             mock.patch.object(backends.subprocess, "run", side_effect=fake_run):
             out = net_mod.netavark_setup(self.CFG, holder, "mycontainer",
                                          ["8080:80/udp"])
         req = captured["req"]
