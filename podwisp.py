@@ -36,7 +36,7 @@ from lib.util import dir_size, human_size, read_tail_lines, shq, wait_until
 from lib.runtime import ContainerRuntime, NoSuchContainerError, \
     RuntimeError_, no_such_container_msg  # noqa: E402
 from lib.store import RegistryError, Store  # noqa: E402
-VERSION = "0.1.0"
+from lib import __version__ as VERSION
 
 
 

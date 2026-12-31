@@ -36,7 +36,8 @@ def copy_sources(staging: str):
 
 
 def main() -> int:
-    version = "0.1.0"
+    sys.path.insert(0, ROOT)
+    from lib import __version__ as version
     os.makedirs(DIST, exist_ok=True)
     target = os.path.join(DIST, "podwisp")
     with tempfile.TemporaryDirectory() as tmp:
