@@ -500,7 +500,8 @@ def cmd_inspect(rt: ContainerRuntime, store: Store, args):
         port_bindings = _port_bindings(meta.get("ports"))
         image_ref = meta.get("image_ref") or meta.get("image")
         out.append({
-            "Id": name,
+            # Same id as the ps CONTAINER ID column (sha256 of the name)
+            "Id": _container_id(cname),
             "Created": _rfc3339(meta.get("created_at")),
             "Path": (meta.get("command") or [""])[0],
             "Args": (meta.get("command") or [""])[1:],
@@ -520,7 +521,7 @@ def cmd_inspect(rt: ContainerRuntime, store: Store, args):
             "Image": image_ref,
             "ImageName": image_ref,
             "ImageID": meta.get("image"),
-            "Name": "/" + name,
+            "Name": "/" + cname,
             "Platform": {"architecture": oci.get("architecture") or "amd64",
                          "os": oci.get("os") or "linux"},
             "HostConfig": {

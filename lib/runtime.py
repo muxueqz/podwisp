@@ -88,7 +88,7 @@ class ContainerRuntime:
 
     def log_path(self, name: str) -> str:
         """Persistent container stdout/stderr (podman logs source)."""
-        return os.path.join(self.bundles, name, "container.log")
+        return os.path.join(self.bundles, self._canon(name), "container.log")
 
     def refresh_hosts_files(self):
         """Container DNS (host-network path): write the names/aliases of the
@@ -175,6 +175,14 @@ class ContainerRuntime:
             if len(hits) == 1:
                 return ctrs[hits[0]]
         return None
+
+    def _canon(self, name: str) -> str:
+        """Real container name for a ref: exact match, else the unique hex
+        id prefix shown by ps. Bundle/crun-state paths are keyed by it."""
+        if name in self._load_containers():
+            return name
+        meta = self.get(name)
+        return (meta or {}).get("name") or name
 
     def list(self):
         return self._load_containers()
@@ -564,10 +572,11 @@ class ContainerRuntime:
         map lets images chown to non-root users (redis uid 999)."""
         import shlex as _shlex
         import time
-        ctrs = self._load_containers()
-        meta = ctrs.get(name)
+        meta = self.get(name)
         if not meta:
-            raise RuntimeError_(f"no such container: {name}")
+            raise RuntimeError_(no_such_container_msg(name))
+        # The bundle/netns/crun paths are keyed by the real container name
+        name = meta.get("name") or name
         bundle = os.path.join(self.bundles, name)
         state = os.path.join(self.run_root, "netns", name)
         os.makedirs(state, exist_ok=True)
@@ -685,6 +694,7 @@ class ContainerRuntime:
         return self._start_cmd(name, detach=False)
 
     def status(self, name: str) -> str:
+        name = self._canon(name)
         try:
             ret = self._crun("state", name)
             state = json.loads(ret.stdout)
@@ -693,9 +703,12 @@ class ContainerRuntime:
             return "unknown"
 
     def stop(self, name: str, signal_: str = "TERM"):
-        self._crun("kill", name, signal_, check=False)
+        self._crun("kill", self._canon(name), signal_, check=False)
 
     def delete(self, name: str):
+        # The bundle, crun state and containers.json are all keyed by the
+        # real name; a ps-shown hex id prefix must resolve first
+        name = self._canon(name)
         self._crun("delete", name, check=False)
         # A failed start leaves crun state dirs that make later runs fail
         # with "cannot open status file"
@@ -733,10 +746,10 @@ class ContainerRuntime:
     def set_network(self, name: str, network: str):
         """network connect/disconnect (stopped containers only): update the
         meta's network."""
-        ctrs = self._load_containers()
-        meta = ctrs.get(name)
+        meta = self.get(name)
         if not meta:
-            raise RuntimeError_(f"no such container: {name}")
+            raise RuntimeError_(no_such_container_msg(name))
+        name = meta.get("name") or name
         if self.status(name) == "running":
             raise RuntimeError_(
                 f"cannot change network of running container: {name} "
@@ -751,10 +764,10 @@ class ContainerRuntime:
     def rename(self, old: str, new: str):
         """Rename a stopped container: sync the bundle dir, crun state and
         the state files."""
-        ctrs = self._load_containers()
-        meta = ctrs.get(old)
+        meta = self.get(old)
         if not meta:
-            raise RuntimeError_(f"no such container: {old}")
+            raise RuntimeError_(no_such_container_msg(old))
+        old = meta.get("name") or old
         if self.status(old) == "running":
             raise RuntimeError_(f"cannot rename running container: {old}")
         if new in ctrs:
