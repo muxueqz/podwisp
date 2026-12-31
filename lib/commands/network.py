@@ -218,17 +218,6 @@ def cmd_system(rt: ContainerRuntime, store: Store, args):
             rt.delete(name)
             print(f"Deleted container: {name}")
         used = {meta.get("image") for meta in rt.list().values()}
-        # Defense: the bundle meta is the second source of truth
-        # (containers.json may be wiped externally)
-        if os.path.isdir(rt.bundles):
-            for fname in os.listdir(rt.bundles):
-                mpath = os.path.join(rt.bundles, fname, "meta.json")
-                if os.path.isfile(mpath):
-                    try:
-                        with open(mpath) as f:
-                            used.add(json.load(f).get("image"))
-                    except (OSError, ValueError):
-                        pass
         used.discard(None)
         if os.path.isdir(store.refs):
             for _entry in store.list_refs_detailed():

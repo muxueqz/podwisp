@@ -5,7 +5,6 @@ Layout (run_root, default ~/.local/run/podwisp):
     bundles/<name>/config.json   OCI runtime config
     bundles/<name>/rootfs        overlayfs merged mount point (while running)
     bundles/<name>/upper/        container writable layer
-    bundles/<name>/meta.json     podwisp metadata (image, mounts, network, labels)
     containers.json              global container table {name: meta}
 """
 
@@ -92,9 +91,6 @@ class ContainerRuntime:
 
     def _save_containers(self, ctrs: dict):
         self.state.save(ctrs)
-
-    def _meta_path(self, name: str) -> str:
-        return os.path.join(self.bundles, name, "meta.json")
 
     def log_path(self, name: str) -> str:
         """Persistent container stdout/stderr (podman logs source)."""
@@ -210,26 +206,8 @@ class ContainerRuntime:
             targets = [netname]
         if ctrs is None:
             ctrs = self._load_containers()
-        # merge bundle metas not yet in containers.json (one directory scan)
-        merge_added = []
-        if os.path.isdir(self.bundles):
-            for fname in os.listdir(self.bundles):
-                if fname in ctrs:
-                    continue
-                mpath = os.path.join(self.bundles, fname, "meta.json")
-                if os.path.isfile(mpath):
-                    try:
-                        with open(mpath) as f:
-                            ctrs[fname] = json.load(f)
-                        merge_added.append(fname)
-                    except (OSError, ValueError):
-                        pass
         if running is None:
             running = self._running_set(ctrs)
-        elif merge_added:
-            # bundle-only containers were not in the caller's sweep
-            running = running | {n for n in merge_added
-                                 if self._raw_status(n) == "running"}
         for nname in targets:
             if nname not in nets:
                 continue
@@ -682,7 +660,7 @@ class ContainerRuntime:
         # Container DNS: host network uses the /etc/hosts managed block (the
         # group's running container names/aliases)
         try:
-            self.state.insert_container(self.bundles, name, meta)
+            self.state.insert_container(name, meta)
         except KeyError:
             shutil.rmtree(bundle, ignore_errors=True)
             raise RuntimeError_(f"container {name} already exists")
@@ -809,7 +787,7 @@ class ContainerRuntime:
         if st not in ("running", "stopped"):
             raise RuntimeError_(f"start {name}: not running, see {log}")
         meta["status"] = "running"
-        self.state.put_container(self.bundles, name, meta)
+        self.state.put_container(name, meta)
         # Refresh DNS once the new container is in place (a late-started
         # container becomes resolvable immediately)
         self.refresh_dns_all(networks=meta["network"]
@@ -872,8 +850,7 @@ class ContainerRuntime:
             # makes pasta exit on its own)
             if os.path.isdir(bundle):
                 try:
-                    with open(os.path.join(bundle, "meta.json")) as f:
-                        meta = json.load(f)
+                    meta = _meta or {}
                     keeper = meta.get("keeper")
                     if keeper and keeper.get("pid"):
                         # best-effort invoker teardown before the keeper dies
@@ -906,7 +883,7 @@ class ContainerRuntime:
                 f"(stop it first)")
         _old_net = meta.get("network")
         meta["network"] = network
-        self.state.put_container(self.bundles, name, meta)
+        self.state.put_container(name, meta)
         _nets = sorted({n for n in (_old_net, network) if n and n != "host"})
         self.refresh_dns_all(networks=_nets or None)
 
@@ -934,7 +911,6 @@ class ContainerRuntime:
                 if os.path.isdir(old_bundle):
                     os.rename(old_bundle, new_bundle)
                     moved = True
-                self.state.write_meta(self.bundles, new, renamed)
             except OSError as e:
                 if moved:
                     try:

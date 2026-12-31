@@ -122,21 +122,6 @@ def cmd_rmi(rt: ContainerRuntime, store: Store, args):
     used = {}
     for cname, meta in rt.list().items():
         used.setdefault(meta.get("image"), []).append(cname)
-    # Defense: containers.json can drift from the real running state (e.g.
-    # wiped externally); each bundle's meta.json records the container's
-    # image — include it in the in-use table too
-    if os.path.isdir(rt.bundles):
-        for fname in os.listdir(rt.bundles):
-            mpath = os.path.join(rt.bundles, fname, "meta.json")
-            if not os.path.isfile(mpath):
-                continue
-            try:
-                with open(mpath) as f:
-                    bmeta = json.load(f)
-                used.setdefault(bmeta.get("image"), []).append(fname)
-            except (OSError, ValueError):
-                pass
-
     ref_targets = store.list_refs
 
     def check_not_in_use(img_id):

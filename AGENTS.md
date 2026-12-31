@@ -17,7 +17,7 @@
 - `lib/commands/{container,image,network,auth}.py`：命令实现（经表分发；`cmd_container` 懒导入 COMMANDS 避免循环）
 - `lib/cliutil.py`：die/die_error/die_usage、组子命令分发、统一 flag 解析（`_parse_simple_flags`）、帮助/用法表
 - `lib/engine.py`：CLI 与 serve 共用的只读模型（inspect/list/模板渲染）+ 生命周期写操作（start/stop/restart/wait/remove）
-- `lib/state.py`：containers.json + bundle meta.json 的唯一写入方（原子写、flock、可重入事务）
+- `lib/state.py`：containers.json 唯一真相与唯一写入方（原子写、flock、可重入事务、按 stat 缓存）
 - `lib/runtime.py`：OCI 运行时（crun 默认）、overlay、netns、exec-chroot；`lib/store.py`：OCI pull/流式解包/ref/镜像；`lib/build.py`：Dockerfile 解释器；`lib/net.py`：nsd keeper、pasta/netavark/CNI、aardvark
 - `lib/config.py`：config.toml 单次缓存读、run_root 解析、proxy 设置（三者同源）
 - `podwisp_serve.py`：Docker Engine API 兼容接口；状态挂在 `UnixHTTPServer` 实例上，不要用类属性
@@ -29,7 +29,7 @@
 
 ## 易踩坑（本仓特有）
 
-- 状态双写：containers.json 与 bundle meta.json 都是真相源，**只能**通过 `ContainerState` 方法写（put_container/insert_container/update_container/rename_entry/locked()），不要手写任一文件；create 判重必须在锁内插入
+- 状态单一真相：containers.json 是唯一持久化状态（bundle 里的旧 meta.json 已不再写，仅在 containers.json 缺失时由 `import_legacy_bundles` 一次性迁移）；**只能**通过 `ContainerState` 方法写（put_container/insert_container/update_container/rename_entry/locked()），不要手写文件；create 判重必须在锁内插入
 - 容器 id = sha256(name)，≥12 位 hex 前缀在所有命令可解析（`require()`/`_canon()`）；改名/删除要同步 bundle 目录与 crun 状态目录，且 rename 失败要回滚 state
 - `_Lazy` 包装的 rt/store：不碰 runtime 的命令不要触发实例化（overlay 探测要起子进程）；serve 的 exec 捕获走 `run_handler(capture=True)`，不要恢复全局变量；`/podwisp/cli` 换全局 stdout，必须串行（长 `logs -f` 会阻塞其他远程调用，属已知结构限制）
 - overlay 探测有缓存：进程内 + run_root 下 `.overlay-probe` 标记；环境变了用 `PODWISP_FORCE_PROBE=1`

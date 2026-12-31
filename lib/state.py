@@ -151,44 +151,32 @@ class ContainerState:
             ctrs[name] = meta
         self.update(_m)
 
-    # -- transactional bundle-meta + containers.json writes --
-    # meta.json is written (atomically) inside the same flock as
-    # containers.json, meta first: a crash between the two leaves an
-    # orphan bundle that refresh merge can rediscover, never a
-    # containers.json entry pointing at stale/missing bundle meta.
+    # -- container-table writes (containers.json is the single truth) --
+    # The bundle's old per-bundle meta.json is no longer written; state
+    # lives only in containers.json under the flock.
 
-    def write_meta(self, bundles_dir: str, name: str, meta: dict):
-        atomic_write_json(self.meta_path(bundles_dir, name), meta, indent=2)
-
-    @staticmethod
-    def meta_path(bundles_dir: str, name: str) -> str:
-        return os.path.join(bundles_dir, name, "meta.json")
-
-    def put_container(self, bundles_dir: str, name: str, meta: dict):
+    def put_container(self, name: str, meta: dict):
         def _m(ctrs):
-            self.write_meta(bundles_dir, name, meta)
             ctrs[name] = meta
         self.update(_m)
 
-    def insert_container(self, bundles_dir: str, name: str, meta: dict):
+    def insert_container(self, name: str, meta: dict):
         """put_container that fails with KeyError(name) when the name is
         already taken — the existence check and the insert happen in the
         same locked update, so concurrent creates cannot clobber."""
         def _m(ctrs):
             if name in ctrs:
                 raise KeyError(name)
-            self.write_meta(bundles_dir, name, meta)
             ctrs[name] = meta
         self.update(_m)
 
-    def update_container(self, bundles_dir: str, name: str, mutator):
-        """Apply mutator(meta) -> meta under lock; persist meta+entry.
+    def update_container(self, name: str, mutator):
+        """Apply mutator(meta) -> meta under lock; persist the entry.
         Raises KeyError(name) when absent."""
         def _m(ctrs):
             if name not in ctrs:
                 raise KeyError(name)
             new_meta = mutator(ctrs[name])
-            self.write_meta(bundles_dir, name, new_meta)
             ctrs[name] = new_meta
             return new_meta
         return self.update(_m)

@@ -61,16 +61,12 @@ class TestRuntimeStateBugs(unittest.TestCase):
                 "status": "created", "aliases": []}
         self.rt.state.put("web", meta)
         os.makedirs(os.path.join(self.rt.bundles, "web"), exist_ok=True)
-        with open(self.rt._meta_path("web"), "w") as f:
-            json.dump(meta, f)
         self.rt.status = lambda name: "created"  # never running
 
     def test_set_network_persists(self):
         self.rt.refresh_dns_all = lambda netname=None, networks="all": None
         self.rt.set_network("web", "demo")
         self.assertEqual(self.rt.state.load()["web"]["network"], "demo")
-        with open(self.rt._meta_path("web")) as f:
-            self.assertEqual(json.load(f)["network"], "demo")
 
     def test_rename_persists_and_moves_bundle(self):
         self.rt.rename("web", "api")
@@ -78,8 +74,6 @@ class TestRuntimeStateBugs(unittest.TestCase):
         self.assertNotIn("web", ctrs)
         self.assertEqual(ctrs["api"]["name"], "api")
         self.assertTrue(os.path.isdir(os.path.join(self.rt.bundles, "api")))
-        with open(self.rt._meta_path("api")) as f:
-            self.assertEqual(json.load(f)["name"], "api")
 
     def test_rename_conflict(self):
         self.rt.state.put("api", {"name": "api", "status": "created"})
@@ -813,26 +807,19 @@ class TestStateTransactions(unittest.TestCase):
     def test_insert_container_conflict(self):
         tmp = tempfile.mkdtemp(dir=_test_tmp())
         st = ContainerState(tmp)
-        bundles = os.path.join(tmp, "bundles"); os.makedirs(os.path.join(bundles, "web"))
-        st.insert_container(bundles, "web", {"name": "web", "v": 1})
+        st.insert_container("web", {"name": "web", "v": 1})
         with self.assertRaises(KeyError):
-            st.insert_container(bundles, "web", {"name": "web", "v": 2})
+            st.insert_container("web", {"name": "web", "v": 2})
         self.assertEqual(st.load()["web"]["v"], 1)
-        with open(os.path.join(bundles, "web", "meta.json")) as f:
-            self.assertEqual(json.load(f)["v"], 1)  # meta not clobbered
 
-    def test_put_and_update_container_write_both_files(self):
+    def test_put_and_update_container(self):
         tmp = tempfile.mkdtemp(dir=_test_tmp())
         st = ContainerState(tmp)
-        bundles = os.path.join(tmp, "bundles"); os.makedirs(os.path.join(bundles, "web"))
-        st.put_container(bundles, "web", {"name": "web", "network": "host"})
-        st.update_container(bundles, "web",
-                            lambda m: {**m, "network": "demo"})
-        with open(os.path.join(bundles, "web", "meta.json")) as f:
-            self.assertEqual(json.load(f)["network"], "demo")
+        st.put_container("web", {"name": "web", "network": "host"})
+        st.update_container("web", lambda m: {**m, "network": "demo"})
         self.assertEqual(st.load()["web"]["network"], "demo")
         with self.assertRaises(KeyError):
-            st.update_container(bundles, "ghost", lambda m: m)
+            st.update_container("ghost", lambda m: m)
 
     def test_rename_entry_conflict_and_missing(self):
         tmp = tempfile.mkdtemp(dir=_test_tmp())
