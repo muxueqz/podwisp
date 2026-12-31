@@ -20,6 +20,13 @@ from lib.store import Store
 from lib.util import dir_size, human_size, read_tail_lines
 
 
+def _test_tmp():
+    base = os.environ.get("PODWISP_TEST_TMP")
+    if base and os.path.isdir(base):
+        return tempfile.mkdtemp(dir=base)
+    return tempfile.mkdtemp()
+
+
 def _fake_runtime(tmp):
     """ContainerRuntime without __init__ (no crun / overlay probe)."""
     rt = ContainerRuntime.__new__(ContainerRuntime)
@@ -363,8 +370,8 @@ class TestMissingContainerSubprocess(unittest.TestCase):
         import subprocess
         import sys
         env = dict(os.environ)
-        env["HOME"] = tempfile.mkdtemp()
-        env["XDG_RUNTIME_DIR"] = tempfile.mkdtemp()
+        env["HOME"] = _test_tmp()
+        env["XDG_RUNTIME_DIR"] = _test_tmp()
         return subprocess.run([sys.executable, "podwisp.py", *argv],
                               capture_output=True, text=True, env=env,
                               timeout=60)
@@ -377,3 +384,78 @@ class TestMissingContainerSubprocess(unittest.TestCase):
             self.assertIn('Error: no container with name or ID "ghost" '
                           'found: no such container', r.stderr)
             self.assertEqual(r.stdout, "")
+
+
+class TestMissingObjectExitCodes(unittest.TestCase):
+    """Podman-measured codes for missing image/network/volume:
+    rmi/volume rm/network rm -> 1 (Error: prefix); tag/volume inspect/
+    network inspect/network connect/build(load of bad archive) -> 125."""
+
+    def _cli(self, *argv):
+        import subprocess
+        import sys
+        env = dict(os.environ)
+        env["HOME"] = _test_tmp()
+        env["XDG_RUNTIME_DIR"] = _test_tmp()
+        return subprocess.run([sys.executable, "podwisp.py", *argv],
+                              capture_output=True, text=True, env=env,
+                              timeout=60)
+
+    def _assert(self, argv, code, needle):
+        r = self._cli(*argv)
+        self.assertEqual(r.returncode, code, (argv, r.stdout, r.stderr))
+        self.assertIn(needle, r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        return r
+
+    def test_rmi_missing_image_rc1(self):
+        self._assert(("rmi", "ghostimg"), 1, "Error: ghostimg: image not known")
+
+    def test_tag_missing_image_rc125(self):
+        self._assert(("tag", "ghostimg", "newtag"), 125,
+                     "failed to find image ghostimg: ghostimg: image not known")
+
+    def test_network_inspect_missing_125_empty_list(self):
+        r = self._assert(("network", "inspect", "ghostnet"), 125,
+                         "network ghostnet: network not found")
+        self.assertEqual(r.stdout.strip(), "[]")
+
+    def test_network_rm_missing_rc1(self):
+        self._assert(("network", "rm", "ghostnet"), 1,
+                     "unable to find network with name or ID ghostnet: network not found")
+
+    def test_volume_inspect_missing_125(self):
+        r = self._assert(("volume", "inspect", "ghostvol"), 125,
+                         'no such volume "ghostvol"')
+        self.assertEqual(r.stdout.strip(), "[]")
+
+    def test_volume_rm_missing_rc1(self):
+        self._assert(("volume", "rm", "ghostvol"), 1,
+                     'no volume with name "ghostvol" found: no such volume')
+
+    def test_build_no_context_and_bad_context_125(self):
+        self._assert(("build",), 125,
+                     "no context directory and no Containerfile specified")
+        self._assert(("build", "/nonexistent-ctx-xyz"), 125,
+                     'context must be a directory: "/nonexistent-ctx-xyz"')
+
+    def test_load_missing_archive_125_no_traceback(self):
+        self._assert(("load", "-i", "/nonexistent-xyz.tar"), 125,
+                     "No such file or directory")
+
+    def test_network_disconnect_missing_network_125(self):
+        import argparse as _ap
+        import contextlib
+        import io
+        import types
+        tmp = tempfile.mkdtemp()
+        rt = types.SimpleNamespace(
+            run_root=tmp,
+            get=lambda n: {"name": n, "network": "host"})
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as cm:
+                podwisp.cmd_network(rt, None, _ap.Namespace(
+                    command="network", rest=["disconnect", "ghostnet", "web"]))
+        self.assertEqual(cm.exception.code, 125)
+        self.assertIn("unable to find network with name or ID ghostnet", err.getvalue())

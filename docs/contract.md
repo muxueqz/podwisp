@@ -18,7 +18,7 @@ Source: analysis of containers/podman-compose v1.6.0 (5913 lines).
 |---|---|
 | `--version` | stdout contains a version string |
 | `pull <img>` | exit code 0 on success |
-| `build <args>` | `-t/-f/--target/--build-arg K=V`; ARG defaults with CLI override; `${VAR}`/`$VAR`/`${VAR:-def}`/`${VAR-def}` expansion in FROM; ARG values exposed to RUN env; BuildKit-style `RUN <<EOF` / `COPY <<EOF` heredocs (bodies expand build args and participate in the cache key); `RUN --mount` flags are stripped (cache lost) |
+| `build <args>` | `-t/-f/--target/--build-arg K=V`; ARG defaults with CLI override; `${VAR}`/`$VAR`/`${VAR:-def}`/`${VAR-def}` expansion in FROM; ARG values exposed to RUN env; BuildKit-style `RUN <<EOF` / `COPY <<EOF` heredocs (bodies expand build args and participate in the cache key); `RUN --mount` flags are stripped (cache lost); no context → `Error: no context directory and no Containerfile specified` (125), non-directory context → 125 |
 | `create <args>` | create without starting; exit code 0; supports `-d` semantics (--name etc.) |
 | `start <names...>` | start created containers |
 | `stop <names...>` | stop containers; `-t/--time N` waits N s then escalates to KILL; missing container → podman-style `Error: no container with name or ID "X" found: no such container`, exit 125 (remaining names still processed) |
@@ -29,14 +29,14 @@ Source: analysis of containers/podman-compose v1.6.0 (5913 lines).
 | `inspect` | podman-shaped JSON: containers (Id/Created/Path/Args/State{Status,Running,Paused,Restarting,OOMKilled,Dead,Pid,ExitCode,StartedAt,FinishedAt}/Image/ImageName/ImageID/Name/Platform/HostConfig{NetworkMode,Binds,PortBindings}/Mounts/NetworkSettings{Ports,Networks}/Config{Env,Cmd,Image,WorkingDir,Labels}; Pid live from the crun state) and images (Id/RepoTags/Created/Architecture/Os/Config/Rootfs). `--format/-f` evaluates a small `{{.Field.Sub}}` template subset (`{{.State.Status}}`, `{{.Id}}`, `{{.State.Pid}}`…; unknown templates fall back to the full JSON); `-a/--all`, `-s/--size`, `-l/--latest` accepted. Missing objects: podman-style `Error: no container with name or ID "X" found: no such container`, exit 125 |
 | `exec <ctr> <cmd>` | run inside the container, pass through the exit code; missing container → podman-style error + exit 125; a wiped bundle → `container state missing (<path>) … recreate with "podwisp run"` (125, no raw traceback); the overlay mount fails loudly (125); local exec inherits the terminal stdio (interactive sessions work without a pty) and forwards SIGINT/SIGTERM to the child, returning the real exit code; `-it/-i/-d` accepted; the shared-netns path relays output via a log file + done-marker |
 | `logs <ctr>` | `-f/--follow`, `--tail N`/`-n N`, `-t/--timestamps`, `--since`/`--until` (RFC3339/unix/Go-style `1h30m`), `-l/--latest`, `--names`/`--color`/`--details` (no-op); lines persisted with RFC3339 stamps to `bundles/<ctr>/container.log` (append across restarts) |
-| `rmi <img>` / `image rm` | untag ref files (`Untagged: <ref>`), delete `images/<id>` when last ref and unused (`Deleted: <id>`); refuses images in use (`-f` only for non-running containers — running containers' overlay lowerdir points into the image rootfs); `-a/--all` for unused images; `blobs/` kept (shared layer pool); id / tag / digest forms accepted |
+| `rmi <img>` / `image rm` | untag ref files (`Untagged: <ref>`), delete `images/<id>` when last ref and unused (`Deleted: <id>`); refuses images in use (`-f` only for non-running containers — running containers' overlay lowerdir points into the image rootfs); `-a/--all` for unused images; `blobs/` kept (shared layer pool); id / tag / digest forms accepted; missing image → `Error: <ref>: image not known` (exit 1, podman-measured); `tag` of a missing image → 125 |
 | `pod exists <name>` / `pod create ...` | exit code signals existence; create is accepted |
-| `network exists <name>` / `network create ...` | same |
-| `volume inspect <name>` / `volume create ...` | inspect failure means "not present" |
+| `network exists <name>` / `network create ...` | same; `network inspect` of a missing network prints `[]` then `Error: network <n>: network not found` (125); `network rm` of a missing network → same style (exit 1); `network connect/disconnect` missing network → 125 |
+| `volume inspect <name>` / `volume create ...` | inspect failure means "not present": missing volume prints `[]` then `Error: no such volume "<n>"` (125); `volume rm` of a missing volume → `Error: no volume with name "<n>" found: no such volume` (exit 1) |
 | `images` | image list |
 | `cp` / `push` / `secret` | cp implemented (three-level resolution); push/secret low frequency, clear error in v1 |
 | `save -o <f> <img>...` | docker-archive output (manifest.json + `<confhex>.json` + `<confhex>/layer.tar`); rootfs flattened to one layer, diff_id verifiable by `podman load` |
-| `load -i <f>` | docker-archive import: layers applied in order via `_apply_tar`, image id = config digest, RepoTags written as refs |
+| `load -i <f>` | docker-archive import: layers applied in order via `_apply_tar`, image id = config digest, RepoTags written as refs; missing/invalid archive → `Error: …` (125), no traceback |
 | `export -o <f> <ctr>` | container rootfs tarball (overlay mounted in nsd first — host-side processes cannot see the mount) |
 | `import <tar> [ref]` | rootfs tarball → image (diff_id = tar sha256, minimal config with default PATH) |
 | `commit <ctr> [ref]` | container state → image (merged rootfs copytree, base config Env/Cmd inherited) |

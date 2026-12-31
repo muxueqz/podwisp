@@ -238,7 +238,7 @@ def cmd_pull(rt: ContainerRuntime, store: Store, args):
 def cmd_run(rt: ContainerRuntime, store: Store, args, create_only=False):
     ra = parse_run_args(args.rest)
     if not ra["image_ref"]:
-        die("run: image required")
+        die_usage("run", "image required")
     img_id = store.resolve(ra["image_ref"])
     image_cfg = store.image_config(img_id)
     ra["image_ref"] = ra["image_ref"]
@@ -694,9 +694,9 @@ def cmd_rmi(rt: ContainerRuntime, store: Store, args):
         using = sorted(set(used.get(img_id) or []))
         running = [c for c in using if rt.status(c) == "running"]
         if running:
-            die(f"image used by running container(s): {', '.join(running)}")
+            die_error(f"image used by running container(s): {', '.join(running)}", code=1)
         if using and not force:
-            die(f"image used by container(s): {', '.join(using)}")
+            die_error(f"image used by container(s): {', '.join(using)}", code=1)
 
     def remove_image(img_id):
         img_dir = store.image_dir(img_id)
@@ -717,7 +717,7 @@ def cmd_rmi(rt: ContainerRuntime, store: Store, args):
             hexpart = ref.removeprefix("sha256:").lower()
             if len(hexpart) != 64 or \
                     not all(c in "0123456789abcdef" for c in hexpart):
-                die(f"no such image: {ref}")
+                die_error(f"{ref}: image not known", code=1)
             img_id = "sha256:" + hexpart
         check_not_in_use(img_id)
         # The id form (rmi <id>) untags all remaining refs together; the tag
@@ -770,6 +770,13 @@ def group_sub(args) -> str:
 
 def die(msg, code=1):
     print(f"podwisp: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def die_error(msg, code=125):
+    """Podman-style runtime error: 'Error: <msg>' on stderr, exit code
+    (125 for most engine errors; a few podman commands use 1, measured)."""
+    print(f"Error: {msg}", file=sys.stderr)
     sys.exit(code)
 
 
@@ -990,7 +997,7 @@ def cmd_network(rt: ContainerRuntime, store: Store, args):
                 die("network rm: name required")
             nets = net.load_networks(rt.run_root)
             if rest[1] not in nets:
-                die(f"no such network: {rest[1]}")
+                die_error(f"unable to find network with name or ID {rest[1]}: network not found", code=1)
             del nets[rest[1]]
             net.save_networks(rt.run_root, nets)
             # Shared-netns fallback: stop the network's aardvark keeper on
@@ -1008,7 +1015,8 @@ def cmd_network(rt: ContainerRuntime, store: Store, args):
             name = rest[1] if len(rest) > 1 else die("network inspect: name required")
             nets = net.load_networks(rt.run_root)
             if name not in nets:
-                return 1
+                print("[]")
+                die_error(f"network {name}: network not found")
             print(json.dumps(nets[name], indent=2))
         elif sub in ("exists",):
             name = rest[1] if len(rest) > 1 else ""
@@ -1020,7 +1028,7 @@ def cmd_network(rt: ContainerRuntime, store: Store, args):
                 die("network connect: <network> <container> required")
             netname, cname = pos[0], pos[1]
             if netname not in net.load_networks(rt.run_root):
-                die(f"no such network: {netname}")
+                die_error(f"unable to find network with name or ID {netname}: network not found")
             rt.set_network(cname, netname)
         elif sub == "disconnect":
             pos = [a for a in rest[1:] if not a.startswith("-")]
@@ -1029,6 +1037,9 @@ def cmd_network(rt: ContainerRuntime, store: Store, args):
             meta = rt.get(pos[1])
             if not meta:
                 no_such_container(pos[1])
+            if pos[0] not in net.load_networks(rt.run_root) \
+                    and pos[0] != meta.get("network"):
+                die_error(f"unable to find network with name or ID {pos[0]}: network not found")
             if meta.get("network") == pos[0]:
                 rt.set_network(pos[1], "host")
     except NetworkError as e:
@@ -1080,7 +1091,9 @@ def cmd_build(rt: ContainerRuntime, store: Store, args):
             context = a
         i += 1
     if not context:
-        die("build: context directory required")
+        die_error("no context directory and no Containerfile specified")
+    if not os.path.isdir(context):
+        die_error(f'context must be a directory: "{context}"')
     dockerfile = dockerfile or os.path.join(context, "Dockerfile")
     builder = PythonBuilder(rt, store)
     try:
@@ -1134,18 +1147,19 @@ def cmd_volume(rt: ContainerRuntime, store: Store, args):
             die("volume rm: name required")
         name = rest[1]
         if not os.path.isdir(store.volume_path(name)):
-            die(f"no such volume: {name}")
+            die_error(f'no volume with name "{name}" found: no such volume', code=1)
         in_use = {m.get("volume") for c in rt.list().values()
                   for m in c.get("mounts", []) if m.get("volume")}
         if name in in_use:
-            die(f"volume {name} is in use by a container")
+            die_error(f"volume {name} is in use by a container", code=1)
         store.volume_rm(name)
     elif sub == "inspect":
         if len(rest) < 2:
             die("volume inspect: name required")
         name = rest[1]
         if not os.path.isdir(store.volume_path(name)):
-            die(f"no such volume: {name}", code=1)
+            print("[]")
+            die_error(f'no such volume "{name}"')
         print(json.dumps({"Name": name,
                           "Mountpoint": store.volume_path(name),
                           "Driver": "local"}, indent=2))
@@ -1173,7 +1187,7 @@ def cmd_tag(rt: ContainerRuntime, store: Store, args):
                 os.path.isdir(img_dir):
             img_id = "sha256:" + hexpart
         else:
-            die(f"no such image: {src}")
+            die_error(f"failed to find image {src}: {src}: image not known")
     for new in refs[1:]:
         store.write_ref(new, img_id)
     return 0
@@ -1617,7 +1631,7 @@ def _overlay_tar(rt: ContainerRuntime, store: Store, meta: dict,
     net.run_in_nsd(rt.run_root, script, script + ".log")
     if wait_until(lambda: os.path.exists(out_tar + ".done"), 60, 0.2):
         return out_tar
-    die(f"export: overlay tar timed out (see {script}.log)")
+    die_error(f"export: overlay tar timed out (see {script}.log)")
 
 
 def cmd_export(rt: ContainerRuntime, store: Store, args):
@@ -1730,18 +1744,24 @@ def cmd_load(rt: ContainerRuntime, store: Store, args):
     if not path:
         die_usage("load", "load -i <file>")
     loaded = []
-    with tarfile.open(path) as tf:
+    try:
+        tf_obj = tarfile.open(path)
+    except OSError as e:
+        die_error(f"{e.filename or path}: {e.strerror or e}")
+    except tarfile.TarError as e:
+        die_error(str(e))
+    with tf_obj as tf:
         try:
             manifest = json.load(tf.extractfile("manifest.json"))
         except KeyError:
-            die("load: not a docker-archive (manifest.json missing)")
+            die_error("load: not a docker-archive (manifest.json missing)")
         for entry in manifest:
             cfg_inner = json.load(tf.extractfile(entry["Config"]))
             rootfs = tempfile.mkdtemp(prefix="podwisp-load-")
             for layer in entry.get("Layers") or []:
                 lf = tf.extractfile(layer)
                 if lf is None:
-                    die(f"load: layer {layer} missing in archive")
+                    die_error(f"load: layer {layer} missing in archive")
                 store._apply_tar_stream(lf, rootfs)
             img_id = _new_image(store, rootfs, cfg_inner)
             shutil.rmtree(rootfs, ignore_errors=True)
@@ -1873,7 +1893,7 @@ def cmd_search(rt: ContainerRuntime, store: Store, args):
         with _http(url) as r:
             data = json.load(r)
     except OSError as e:
-        die(f"search: registry unreachable ({e})")
+        die_error(f"search: registry unreachable ({e})")
     print(f"{'NAME':<40}{'DESCRIPTION':<48}{'STARS':>7} OFFICIAL")
     for it in data.get("results", []):
         desc = (it.get("description") or "").replace("\n", " ")[:46]
