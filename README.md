@@ -88,7 +88,7 @@ run_root = ""               # empty = auto-resolved (see below)
 rootfs when the filesystem does not suit an upperdir.
 
 Environment variables: `PODWISP_SOCKET` (unix socket for serve/remote client),
-`PODWISP_PROXY` / `https_proxy` (registry access), plus `-H <path>` on the CLI
+`PODWISP_PROXY` / `https_proxy` (registry access; no implicit default proxy — configure `proxy` in config.toml or one of these env vars), plus `-H <path>` on the CLI
 (overrides the env var).
 
 ## Limitations

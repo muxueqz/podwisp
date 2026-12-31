@@ -80,11 +80,15 @@ _PROXY_OPENER = None
 
 
 def set_proxy(proxy: str):
+    """Install the configured proxy opener, or clear it (None) when no
+    proxy is configured so urllib falls back to its default behaviour."""
     global _PROXY_OPENER
     if proxy:
         _PROXY_OPENER = urllib.request.build_opener(
             urllib.request.ProxyHandler({"http": proxy, "https": proxy})
         )
+    else:
+        _PROXY_OPENER = None
 
 
 def get_proxy() -> str:

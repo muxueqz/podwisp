@@ -935,8 +935,7 @@ class TestConfigSingleRead(unittest.TestCase):
             self.assertEqual(self.cfgmod.proxy_setting(), "http://env:2")
         os.environ.pop("PODWISP_PROXY", None)
         os.environ.pop("https_proxy", None)
-        self.assertEqual(self.cfgmod.proxy_setting(),
-                         self.cfgmod.DEFAULT_PROXY)
+        self.assertEqual(self.cfgmod.proxy_setting(), "")  # explicit only
 
     def test_resolve_run_root_env_cached(self):
         a = os.path.join(self.tmp, "ra"); b = os.path.join(self.tmp, "rb")

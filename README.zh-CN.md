@@ -87,7 +87,7 @@ run_root = ""               # 留空 = 自动解析（见下）
 overlay 探测会自动回退为复制 rootfs 模式。
 
 环境变量：`PODWISP_SOCKET`（serve 监听/客户端连接的 unix socket）、
-`PODWISP_PROXY` / `https_proxy`（registry 访问），CLI 端可用 `-H <路径>`
+`PODWISP_PROXY` / `https_proxy`（registry 访问；不再有隐式默认代理，需在 config.toml 配 `proxy` 或设这两个环境变量），CLI 端可用 `-H <路径>`
 覆盖环境变量。
 
 ## 范围与限制

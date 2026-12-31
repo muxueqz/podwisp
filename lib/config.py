@@ -14,8 +14,6 @@ DEFAULT_CONFIG = {
     "run_root": "",  # empty = auto-resolved (see resolve_run_root)
 }
 
-DEFAULT_PROXY = "http://127.0.0.1:31081"
-
 _cache = {}
 _cache_lock = threading.Lock()
 _run_root_cache = {}
@@ -105,10 +103,10 @@ def load_config() -> dict:
 
 
 def proxy_setting() -> str:
-    """Proxy URL: config.toml `proxy` > PODWISP_PROXY > https_proxy >
-    DEFAULT_PROXY (kept for compatibility with existing deployments)."""
+    """Proxy URL: config.toml `proxy` > PODWISP_PROXY > https_proxy.
+    Empty when unset — no implicit default proxy (explicit config only)."""
     cfg_proxy = read_config_toml().get("proxy")
     if cfg_proxy:
         return cfg_proxy
     return os.environ.get("PODWISP_PROXY") or os.environ.get("https_proxy") \
-        or DEFAULT_PROXY
+        or ""
