@@ -1041,3 +1041,39 @@ class TestExecFlagParsing(unittest.TestCase):
         self.assertEqual(rc, 7)
         self.assertEqual(seen, {"name": "web", "command": ["sh", "-c", "true"],
                                 "env": ["A=1"], "workdir": "/app"})
+
+
+class TestFileStateInfo(unittest.TestCase):
+    def _write_status(self, rt, name, obj):
+        d = os.path.join(rt.run_root, "crun-root", name)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "status"), "w") as f:
+            json.dump(obj, f)
+
+    def test_running_from_status_file_without_subprocess(self):
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        rt = _fake_runtime(tmp)
+        rt.runtime = "/nonexistent-crun-binary-xyz"
+        self._write_status(rt, "web", {"status": "running", "pid": os.getpid()})
+        rt.state.put("web", {"name": "web", "status": "running"})
+        self.assertEqual(rt.status("web"), "running")
+        self.assertEqual(rt.state_info("web")["pid"], os.getpid())
+
+    def test_dead_pid_reported_stopped(self):
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        rt = _fake_runtime(tmp)
+        rt.runtime = "/nonexistent-crun-binary-xyz"
+        dead = 999999
+        if os.path.exists(f"/proc/{dead}"):
+            self.skipTest("pid 999999 in use")
+        self._write_status(rt, "web", {"status": "running", "pid": dead})
+        self.assertEqual(rt.status("web"), "stopped")
+
+    def test_missing_status_file_falls_back(self):
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        rt = _fake_runtime(tmp)
+        rt.runtime = "crun"
+        with mock.patch.object(ContainerRuntime, "_crun") as m:
+            m.return_value.stdout = '{"status": "running", "pid": 7}'
+            self.assertEqual(rt.status("web"), "running")
+            m.assert_called()

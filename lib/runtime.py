@@ -99,8 +99,42 @@ class ContainerRuntime:
         """Persistent container stdout/stderr (podman logs source)."""
         return os.path.join(self.bundles, self._canon(name), "container.log")
 
+    def _file_state_info(self, cname: str):
+        """Read crun-root/<name>/status directly (no subprocess).
+
+        The status file is what `crun state` itself reads, but crun also
+        re-checks the init pid: a file saying "running" whose pid is dead
+        or a zombie is really stopped. Returns None on any miss/parse
+        failure so callers fall back to the subprocess."""
+        path = os.path.join(self.run_root, "crun-root", cname, "status")
+        try:
+            with open(path) as f:
+                st = json.load(f)
+            status = (st.get("status") or "unknown").lower()
+            pid = int(st.get("pid") or 0)
+        except (OSError, ValueError, AttributeError):
+            return None
+        if status == "running" and pid:
+            try:
+                with open(f"/proc/{pid}/stat") as f:
+                    if f.read().rsplit(") ", 1)[-1].split(" ", 1)[0] == "Z":
+                        status = "stopped"
+            except OSError:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    status = "stopped"
+                except PermissionError:
+                    pass  # exists, owned by someone else
+                except OSError:
+                    status = "stopped"
+        return {"status": status, "pid": pid}
+
     def _raw_status(self, cname: str) -> str:
-        """crun state for a real container name (no state-file reload)."""
+        """Container status for a real name: status file first, else crun."""
+        info = self._file_state_info(cname)
+        if info is not None:
+            return info["status"]
         try:
             ret = self._crun("state", cname)
             return json.loads(ret.stdout).get("status", "unknown").lower()
@@ -756,10 +790,14 @@ class ContainerRuntime:
         return self._start_cmd(name, detach=False)
 
     def state_info(self, name: str) -> dict:
-        """One crun state call -> {"status": ..., "pid": ...} (shared by
-        status() and inspect, which previously each called it)."""
+        """{"status": ..., "pid": ...} from the status file when present,
+        else one crun state call (shared by status() and inspect)."""
+        canon = self._canon(name)
+        info = self._file_state_info(canon)
+        if info is not None:
+            return info
         try:
-            ret = self._crun("state", self._canon(name))
+            ret = self._crun("state", canon)
             st = json.loads(ret.stdout)
             return {"status": (st.get("status") or "unknown").lower(),
                     "pid": int(st.get("pid") or 0)}
