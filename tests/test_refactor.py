@@ -39,13 +39,15 @@ def _fake_runtime(tmp):
 
 class TestNoDuplicateDefs(unittest.TestCase):
     def test_podwisp_top_level_unique(self):
-        tree = ast.parse(open("podwisp.py").read())
+        with open("podwisp.py") as f:
+            tree = ast.parse(f.read())
         names = [n.name for n in tree.body if isinstance(n, ast.FunctionDef)]
         self.assertEqual(len(names), len(set(names)),
                          [n for n in names if names.count(n) > 1])
 
     def test_serve_methods_unique(self):
-        tree = ast.parse(open("podwisp_serve.py").read())
+        with open("podwisp_serve.py") as f:
+            tree = ast.parse(f.read())
         for cls in ast.walk(tree):
             if isinstance(cls, ast.ClassDef):
                 names = [n.name for n in cls.body
@@ -545,7 +547,8 @@ db_path = os.path.join(root, "fake-db.json")
 log_path = os.path.join(root, "fake-log.txt")
 db = {}
 if os.path.exists(db_path):
-    db = json.load(open(db_path))
+    with open(db_path) as f:
+        db = json.load(f)
 with open(log_path, "a") as f:
     f.write(" ".join(args) + "\n")
 cmd = args[0] if args else ""
@@ -564,7 +567,8 @@ elif cmd == "delete":
     db.pop(args[1] if len(args) > 1 else "", None)
 elif cmd == "run":
     db[args[-1]] = {"status": "running", "pid": 4242}
-json.dump(db, open(db_path, "w"))
+with open(db_path, "w") as f:
+    json.dump(db, f)
 '''
 
 
@@ -594,7 +598,8 @@ class TestFakeCrunIntegration(unittest.TestCase):
     def _calls(self):
         if not os.path.exists(self.log_path):
             return []
-        return open(self.log_path).read().splitlines()
+        with open(self.log_path) as f:
+            return f.read().splitlines()
 
     def test_status_and_state_info(self):
         self._seed()
@@ -949,7 +954,8 @@ class TestNetavarkRequest(unittest.TestCase):
         tmp = tempfile.mkdtemp(dir=_test_tmp())
         with mock.patch.object(net_mod, "_bin", lambda n: "/bin/" + n):
             net_mod.netavark_prepare(self.CFG, "mycontainer", ["8080:80", "5353:53/udp"], tmp)
-        req = json.load(open(os.path.join(tmp, "netavark-in.json")))
+        with open(os.path.join(tmp, "netavark-in.json")) as f:
+            req = json.load(f)
         self.assertEqual(req["netns"], "__NETNS_PID__")
         self.assertEqual(req["container_name"], "mycontainer")
         self.assertEqual(req["network_info"], {})
@@ -1276,12 +1282,14 @@ class TestBuildRunIntegration(unittest.TestCase):
             self.assertEqual(f.read(), "copied")
         self.assertIn("A=1", store.image_config(final)["config"]["Env"])
         log_path = os.path.join(tmp, "crun-root", "fake-log.txt")
-        runs1 = [l for l in open(log_path).read().splitlines() if l.startswith("run ")]
+        with open(log_path) as f:
+            runs1 = [l for l in f.read().splitlines() if l.startswith("run ")]
         self.assertEqual(len(runs1), 1)
         # second build: every step cached, fake crun not invoked again
         final2 = PythonBuilder(rt, store).build(ctx, df, tag="app:latest")
         self.assertEqual(final2, final)
-        runs2 = [l for l in open(log_path).read().splitlines() if l.startswith("run ")]
+        with open(log_path) as f:
+            runs2 = [l for l in f.read().splitlines() if l.startswith("run ")]
         self.assertEqual(len(runs2), 1)
 
 
@@ -1322,7 +1330,10 @@ class TestSelectManifest(unittest.TestCase):
             return json.dumps(manifest).encode(), "application/vnd.oci.image.manifest.v1+json", {}, "base"
 
         store._pull_manifest = fake_pull_manifest
-        store._fetch_blob_to_path = lambda ref, d, h, dest: open(dest, "wb").write(b"{}")
+        def _write_blob(ref, d, h, dest):
+            with open(dest, "wb") as f:
+                f.write(b"{}")
+        store._fetch_blob_to_path = _write_blob
         store._unpack_layers = lambda *a, **k: None
         store.pull("example.com/img:v1")
         self.assertEqual(calls["n"], 2)

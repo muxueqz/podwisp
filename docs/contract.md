@@ -33,7 +33,7 @@ Source: analysis of containers/podman-compose v1.6.0 (5913 lines).
 | `pod exists <name>` / `pod create ...` | exit code signals existence; create is accepted |
 | `network exists <name>` / `network create ...` | same; `network inspect` of a missing network prints `[]` then `Error: network <n>: network not found` (125); `network rm` of a missing network → same style (exit 1); `network connect/disconnect` missing network → 125 |
 | `volume inspect <name>` / `volume create ...` | inspect failure means "not present": missing volume prints `[]` then `Error: no such volume "<n>"` (125); `volume rm` of a missing volume → `Error: no volume with name "<n>" found: no such volume` (exit 1) |
-| `images` | image list |
+| `images` | image list; SIZE is apparent size (sum of st_size, symlinks skipped), not disk-block usage — differs slightly from `du -sh` |
 | `cp` / `push` / `secret` | cp implemented (three-level resolution); push/secret low frequency, clear error in v1 |
 | `save -o <f> <img>...` | docker-archive output (manifest.json + `<confhex>.json` + `<confhex>/layer.tar`); rootfs flattened to one layer, diff_id verifiable by `podman load` |
 | `load -i <f>` | docker-archive import: layers applied in order via `_apply_tar`, image id = config digest, RepoTags written as refs; missing/invalid archive → `Error: …` (125), no traceback |

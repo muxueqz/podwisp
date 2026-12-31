@@ -245,21 +245,9 @@ def cmd_save(rt: ContainerRuntime, store: Store, args):
     import io
     import re
     import tarfile
-    out, images = None, []
-    rest = args.rest or []
-    i = 0
-    while i < len(rest):
-        a = rest[i]
-        if a in ("-o", "--output"):
-            i += 1
-            out = rest[i]
-        elif a.startswith("--output="):
-            out = a.split("=", 1)[1]
-        elif a in ("-f", "--format"):
-            i += 1  # docker-archive is the only supported format
-        elif not a.startswith("-"):
-            images.append(a)
-        i += 1
+    opts, images = _parse_simple_flags(
+        "save", args.rest or [], value_opts=("o", "output", "f", "format"))
+    out = _opt(opts, "o", "output")
     if not out or not images:
         die_usage("save", "save -o <file> <image>...")
     entries = []
@@ -331,19 +319,10 @@ def cmd_load(rt: ContainerRuntime, store: Store, args):
 
 def cmd_export(rt: ContainerRuntime, store: Store, args):
     """podman export: write a container's rootfs as a tarball."""
-    out, ctr = None, None
-    rest = args.rest or []
-    i = 0
-    while i < len(rest):
-        a = rest[i]
-        if a in ("-o", "--output"):
-            i += 1
-            out = rest[i]
-        elif a.startswith("--output="):
-            out = a.split("=", 1)[1]
-        elif not a.startswith("-") and ctr is None:
-            ctr = a
-        i += 1
+    opts, pos = _parse_simple_flags(
+        "export", args.rest or [], value_opts=("o", "output"))
+    out = _opt(opts, "o", "output")
+    ctr = pos[0] if pos else None
     if not out or not ctr:
         die_usage("export", "export -o <file> <container>")
     meta = rt.get(ctr)
