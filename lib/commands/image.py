@@ -382,28 +382,51 @@ def cmd_commit(rt: ContainerRuntime, store: Store, args):
     if not meta:
         no_such_container(ctr)
     # Tar the merged rootfs inside nsd (host-side processes cannot see the
-    # mount), then apply it into a temp rootfs for the new image.
+    # mount), then unpack it while hashing in a single pass (sha256 for the
+    # OCI diff_id is computed from the same read that extracts the tar).
     bundle = os.path.join(rt.bundles, ctr)
     tmp_tar = os.path.join(bundle, "commit-layer.tar")
     _overlay_tar(rt, store, meta, bundle, tmp_tar)
-    _h = hashlib.sha256()
-    with open(tmp_tar, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            _h.update(chunk)
-    layer_hex = _h.hexdigest()
     inner = {}
     if meta.get("image"):
         try:
             inner = store.image_config(meta["image"]).get("config") or {}
         except OSError:
             inner = {}
-    cfg = _docker_config(inner, ["sha256:" + layer_hex])
+    cfg = _docker_config(inner, [])
+    digest = {}
+
+    class _HashingReader:
+        def __init__(self, raw):
+            self._raw = raw
+            self._h = hashlib.sha256()
+
+        def read(self, n=-1):
+            data = self._raw.read(n)
+            self._h.update(data)
+            return data
+
+        def hexdigest(self):
+            return self._h.hexdigest()
+
+        def __getattr__(self, name):
+            return getattr(self._raw, name)
+
     def _apply(rootfs):
         with open(tmp_tar, "rb") as f:
-            store._apply_tar_stream(f, rootfs)
+            hr = _HashingReader(f)
+            store._apply_tar_stream(hr, rootfs)
+            digest["hex"] = hr.hexdigest()
+
+    def _finalize(c):
+        c = dict(c)
+        c["rootfs"] = {"type": "layers",
+                       "diff_ids": ["sha256:" + digest["hex"]]}
+        return c
 
     try:
-        img_id = store.create_image_from_tar(_apply, cfg)
+        img_id = store.create_image_from_tar(_apply, cfg,
+                                             finalize_cfg=_finalize)
     finally:
         for _p in (tmp_tar, tmp_tar + ".done"):
             try:

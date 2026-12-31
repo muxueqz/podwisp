@@ -1551,3 +1551,44 @@ class TestCommandRegistry(unittest.TestCase):
                            capture_output=True, text=True, env=env, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("rename", r.stdout)
+
+
+class TestCommitSinglePass(unittest.TestCase):
+    def test_commit_hashes_while_extracting(self):
+        import io
+        import tarfile as _tf
+        import types as _types
+        from lib.commands import image as img_mod
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        store = Store(tmp)
+        rootfs = os.path.join(tmp, "root"); os.makedirs(rootfs)
+        with open(os.path.join(rootfs, "f.txt"), "w") as f:
+            f.write("hello")
+        tar_bytes = io.BytesIO()
+        with _tf.open(fileobj=tar_bytes, mode="w") as tf:
+            tf.add(os.path.join(rootfs, "f.txt"), arcname="f.txt")
+        raw = tar_bytes.getvalue()
+        bundles = os.path.join(tmp, "bundles", "ctr"); os.makedirs(bundles)
+
+        def fake_overlay_tar(rt, st, meta, bundle, out_tar):
+            with open(out_tar, "wb") as f:
+                f.write(raw)
+            return out_tar
+
+        rt = _types.SimpleNamespace(bundles=os.path.join(tmp, "bundles"),
+                                    get=lambda n: {"name": "ctr"})
+        import argparse as _ap
+        import contextlib
+        out = io.StringIO()
+        with mock.patch.object(img_mod, "_overlay_tar", fake_overlay_tar), \
+             contextlib.redirect_stdout(out):
+            rc = podwisp.cmd_commit(rt, store, _ap.Namespace(
+                command="commit", rest=["ctr", "tagged:latest"]))
+        self.assertEqual(rc, 0)
+        img_id = out.getvalue().strip().splitlines()[-1]
+        cfg = store.image_config(img_id)["config"]
+        self.assertEqual(cfg["rootfs"]["diff_ids"],
+                         ["sha256:" + hashlib.sha256(raw).hexdigest()])
+        with open(os.path.join(store.image_dir(img_id), "rootfs", "f.txt")) as f:
+            self.assertEqual(f.read(), "hello")
+        self.assertFalse(os.path.exists(os.path.join(bundles, "commit-layer.tar")))

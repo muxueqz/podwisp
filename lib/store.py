@@ -566,21 +566,36 @@ class Store:
         return image_id
 
     def create_image_from_tar(self, apply_fn, cfg: dict,
-                              image_id: str = None) -> str:
+                              image_id: str = None, finalize_cfg=None) -> str:
         """Like create_image but unpack via apply_fn(rootfs) directly into
         the staged image dir — no intermediate temp rootfs + copy.
-        apply_fn is not called when the image already exists."""
+        apply_fn is not called when the image already exists.
+
+        finalize_cfg: optional callable(cfg) -> cfg run after apply_fn; when
+        given, image_id is derived after finalization (needed when apply_fn
+        computes a diff_id while consuming its input, e.g. commit's
+        single-pass hashing tar reader)."""
         import uuid
-        if image_id is None:
-            image_id = self.image_id_for_cfg(cfg)
-        img_dir = self.image_dir(image_id)
-        if os.path.isdir(os.path.join(img_dir, "rootfs")):
-            return image_id
-        tmp = img_dir + ".tmp." + uuid.uuid4().hex
+        final_id_known = image_id is not None or finalize_cfg is None
+        if final_id_known:
+            if image_id is None:
+                image_id = self.image_id_for_cfg(cfg)
+            img_dir = self.image_dir(image_id)
+            if os.path.isdir(os.path.join(img_dir, "rootfs")):
+                return image_id
+        tmp = os.path.join(self.images, ".tmp." + uuid.uuid4().hex)
         try:
             rootfs = os.path.join(tmp, "rootfs")
             os.makedirs(rootfs)
             apply_fn(rootfs)
+            if finalize_cfg is not None:
+                cfg = finalize_cfg(cfg)
+            if not final_id_known:
+                image_id = self.image_id_for_cfg(cfg)
+                img_dir = self.image_dir(image_id)
+                if os.path.isdir(os.path.join(img_dir, "rootfs")):
+                    shutil.rmtree(tmp, ignore_errors=True)
+                    return image_id
             self._stage_image(tmp, cfg)
         except BaseException:
             shutil.rmtree(tmp, ignore_errors=True)
