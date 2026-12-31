@@ -845,3 +845,26 @@ class TestStateTransactions(unittest.TestCase):
         renamed = st.rename_entry("a", "c")
         self.assertEqual(renamed["name"], "c")
         self.assertEqual(sorted(st.load()), ["b", "c"])
+
+
+class TestServeInstanceState(unittest.TestCase):
+    def test_two_servers_isolated_and_capture_not_global(self):
+        import podwisp_serve
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        servers = []
+        try:
+            for i in range(2):
+                sock = os.path.join(tmp, f"s{i}.sock")
+                srv = podwisp_serve.UnixHTTPServer(
+                    sock, runtime=f"rt{i}", store=f"st{i}")
+                servers.append(srv)
+                h = podwisp_serve.ApiHandler.__new__(podwisp_serve.ApiHandler)
+                h.server = srv
+                self.assertEqual(h.runtime, f"rt{i}")
+                self.assertEqual(h.store, f"st{i}")
+                self.assertIs(h.runtime_lock(), srv.lock)
+            self.assertIsNot(servers[0].lock, servers[1].lock)
+        finally:
+            for srv in servers:
+                srv.server_close()
+        self.assertFalse(hasattr(podwisp, "CAPTURE"))

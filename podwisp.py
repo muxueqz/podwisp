@@ -21,9 +21,6 @@ from lib.runtime import ContainerRuntime, NoSuchContainerError, \
 from lib.store import RegistryError, Store  # noqa: E402
 VERSION = "0.1.0"
 
-# Set when serving /podwisp/cli: runtime.exec captures child output for the client
-CAPTURE = False
-
 DEFAULT_CONFIG = {
     "runtime": "crun",
     "store_root": "~/.local/share/podwisp",
@@ -2202,7 +2199,7 @@ def remote_request(socket_path: str, argv: list):
         conn.close()
 
 
-def run_handler(args, runtime=None, store=None) -> int:
+def run_handler(args, runtime=None, store=None, capture=False) -> int:
     """Command dispatch entry (also reused by serve's /podwisp/cli remote
     exec; serve passes its already-constructed runtime/store so remote
     calls skip config reload + object construction)."""
@@ -2213,7 +2210,7 @@ def run_handler(args, runtime=None, store=None) -> int:
         runtime = _Lazy(lambda: ContainerRuntime(cfg["runtime"], cfg["run_root"],
                                                  store._obj()))
     rt = runtime
-    rt.capture_output = CAPTURE
+    rt.capture_output = capture
 
     if args.command == "serve":
         from podwisp_serve import serve

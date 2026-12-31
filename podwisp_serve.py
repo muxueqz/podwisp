@@ -17,17 +17,28 @@ import os
 import re
 import socket
 import sys
+import platform
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 class UnixHTTPServer(ThreadingHTTPServer):
-    daemon_threads = True
-    """AF_UNIX HTTP server, not shipped with http.server."""
+    """AF_UNIX HTTP server, not shipped with http.server.
+
+    Carries its own runtime/store/lock so several servers (or tests) can
+    coexist in one process without class-level shared state."""
     address_family = socket.AF_UNIX
+    daemon_threads = True
+
+    def __init__(self, address, runtime, store):
+        self.runtime = runtime
+        self.store = store
+        self.lock = threading.Lock()  # serializes mutating routes + /podwisp/cli
+        super().__init__(address, ApiHandler)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from lib import engine  # noqa: E402
+from podwisp import VERSION  # noqa: E402
 from lib.runtime import ContainerRuntime, NoSuchContainerError, RuntimeError_  # noqa: E402
 from lib.store import RegistryError, Store  # noqa: E402
 
@@ -39,13 +50,16 @@ def _strip_version(path: str) -> str:
 
 
 class ApiHandler(BaseHTTPRequestHandler):
-    runtime = None   # injected by serve()
-    store = None
-    _lock = threading.Lock()  # serializes mutating routes + /podwisp/cli
+    @property
+    def runtime(self):
+        return self.server.runtime
 
-    @classmethod
-    def runtime_lock(cls):
-        return cls._lock
+    @property
+    def store(self):
+        return self.server.store
+
+    def runtime_lock(self):
+        return self.server.lock
 
     # ---------- Basics ----------
 
@@ -69,10 +83,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         self._json(200, {"OK": "OK"})
 
     def _version_route(self):
+        arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(
+            platform.machine(), platform.machine())
         self._json(200, {
-            "Version": "0.1.0",
+            "Version": VERSION,
             "ApiVersion": API_VERSION,
-            "Os": "linux", "Arch": "amd64",
+            "Os": "linux", "Arch": arch,
         })
 
     def _cli_route(self):
@@ -100,10 +116,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         rc = 1
         try:
             import podwisp
-            podwisp.CAPTURE = True  # runtime.exec captures child output
             ns = argparse.Namespace(version=False,
                                     command=argv[0], rest=argv[1:])
-            rc = podwisp.run_handler(ns, runtime=self.runtime, store=self.store)
+            rc = podwisp.run_handler(ns, runtime=self.runtime, store=self.store,
+                                     capture=True)
         except SystemExit as e:
             rc = e.code if isinstance(e.code, int) else 0
         except Exception as e:
@@ -195,12 +211,17 @@ class ApiHandler(BaseHTTPRequestHandler):
 
 def serve(socket_path: str, cfg: dict):
     store = Store(cfg["store_root"])
-    ApiHandler.runtime = ContainerRuntime(cfg["runtime"], cfg["run_root"], store)
-    ApiHandler.store = store
-
+    runtime = ContainerRuntime(cfg["runtime"], cfg["run_root"], store)
     if os.path.exists(socket_path):
         os.remove(socket_path)
-    httpd = UnixHTTPServer(socket_path, ApiHandler)
-    os.chmod(socket_path, 0o700)  # owner-only access (≈docker.sock threat model)
-    print(f"podwisp serve: listening on {socket_path}", flush=True)
-    httpd.serve_forever()
+    httpd = UnixHTTPServer(socket_path, runtime, store)
+    try:
+        os.chmod(socket_path, 0o700)  # owner-only access (≈docker.sock threat model)
+        print(f"podwisp serve: listening on {socket_path}", flush=True)
+        httpd.serve_forever()
+    finally:
+        httpd.server_close()
+        try:
+            os.unlink(socket_path)
+        except OSError:
+            pass
