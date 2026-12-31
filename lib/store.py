@@ -7,6 +7,7 @@ Directory layout (store_root, default ~/.local/share/podwisp):
     refs/<repo>:<tag>           text file containing the image_id
 """
 
+import copy
 import gzip
 import hashlib
 import http.client
@@ -14,6 +15,7 @@ import json
 import os
 import shutil
 import sys
+import threading
 import urllib.error
 import urllib.request
 
@@ -127,6 +129,10 @@ class Store:
         self.refs = os.path.join(self.root, "refs")
         for d in (self.blobs, self.images, self.refs):
             os.makedirs(d, exist_ok=True)
+        # image_id -> ((path, mtime_ns, size), parsed config); hits return
+        # deep copies (build mutates the cfg it gets), misses re-read.
+        self._cfg_cache = {}
+        self._cfg_lock = threading.Lock()
 
     # ---------- Blob helpers ----------
 
@@ -415,8 +421,18 @@ class Store:
         return os.path.join(self.images, image_id.replace(":", "_"))
 
     def image_config(self, image_id: str) -> dict:
-        with open(os.path.join(self.image_dir(image_id), "config.json")) as f:
-            return json.load(f)
+        path = os.path.join(self.image_dir(image_id), "config.json")
+        st = os.stat(path)  # FileNotFoundError propagates like open() did
+        key = (path, st.st_mtime_ns, st.st_size)
+        with self._cfg_lock:
+            hit = self._cfg_cache.get(image_id)
+            if hit is not None and hit[0] == key:
+                return copy.deepcopy(hit[1])
+        with open(path) as f:
+            data = json.load(f)
+        with self._cfg_lock:
+            self._cfg_cache[image_id] = (key, copy.deepcopy(data))
+        return data
 
     def ref_path(self, ref_str: str) -> str:
         """Canonical ref-file path (single definition of the '/'->'_' rule)."""
@@ -464,6 +480,16 @@ class Store:
         except BaseException:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
+        # refresh the config cache for the just-committed image
+        cfg_path = os.path.join(img_dir, "config.json")
+        try:
+            st = os.stat(cfg_path)
+            with self._cfg_lock:
+                self._cfg_cache[image_id] = (
+                    (cfg_path, st.st_mtime_ns, st.st_size),
+                    {"config": copy.deepcopy(cfg)})
+        except OSError:
+            pass
         return image_id
 
     def resolve(self, ref_str: str):

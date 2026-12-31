@@ -632,3 +632,24 @@ class TestFakeCrunIntegration(unittest.TestCase):
         with self.assertRaises(NoSuchContainerError):
             self.rt.stop("ghost")
         self.assertEqual([c for c in self._calls() if c.startswith("kill ")], [])
+
+
+class TestImageConfigCache(unittest.TestCase):
+    def test_copy_isolation_and_external_rewrite(self):
+        tmp = tempfile.mkdtemp()
+        store = Store(tmp)
+        src = os.path.join(tmp, "src"); os.makedirs(src)
+        img_id = store.create_image(src, {"Env": ["A=1"]})
+        cfg = store.image_config(img_id)
+        cfg["config"]["Env"].append("POISON=1")  # caller mutation
+        self.assertEqual(store.image_config(img_id)["config"]["Env"], ["A=1"])
+        # external rewrite is picked up via stat change
+        cfg_path = os.path.join(store.image_dir(img_id), "config.json")
+        with open(cfg_path, "w") as f:
+            json.dump({"config": {"Env": ["B=2"], "Other": "longer-content"}}, f)
+        self.assertEqual(store.image_config(img_id)["config"]["Env"], ["B=2"])
+
+    def test_missing_config_raises(self):
+        store = Store(tempfile.mkdtemp())
+        with self.assertRaises(OSError):
+            store.image_config("sha256:" + "0" * 64)
