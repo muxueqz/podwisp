@@ -52,6 +52,11 @@ def copy_host_resolv(rootfs: str) -> None:
         pass
 
 
+def no_such_container_msg(name: str) -> str:
+    """Podman-style message for a missing container (shared by CLI and lib)."""
+    return (f'no container with name or ID "{name}" found: no such container')
+
+
 class ContainerRuntime:
     """Unified wrapper over any OCI runtime (crun/runc/youki/krun)."""
 
@@ -767,9 +772,19 @@ class ContainerRuntime:
         user-ns, and a host-side crun exec setns gets Permission denied. The
         chroot approach has no such limitation.
         """
-        meta = self.get(name) or {}
+        meta = self.get(name)
+        if not meta:
+            print(f"Error: {no_such_container_msg(name)}", file=sys.stderr)
+            return 125
         bundle = os.path.join(self.bundles, name)
         rootfs = os.path.join(bundle, "rootfs")
+        if not os.path.isdir(rootfs):
+            # containers.json still knows the container but its bundle is
+            # gone (wiped state): fail clearly instead of leaking the chroot
+            # helper's traceback
+            print(f"Error: container state missing ({rootfs}); state may have "
+                  f'been wiped — recreate with "podwisp run"', file=sys.stderr)
+            return 125
         workdir = workdir or meta.get("cwd") or "/"
 
         # Env: image Env + exec env (the latter wins)
@@ -791,7 +806,9 @@ class ContainerRuntime:
             img_dir = self.store.image_dir(meta["image"])
             ovl = (f"lowerdir={img_dir}/rootfs,upperdir={bundle}/upper,"
                    f"workdir={bundle}/work,userxattr")
-            lines.append(f"mount -t overlay overlay -o {ovl} {rootfs}")
+            lines.append(
+                f"mount -t overlay overlay -o {ovl} {rootfs} || "
+                "{ echo 'podwisp: exec: overlay mount failed' >&2; exit 125; }")
         # Replay bind mounts: mounted at the destination inside the rootfs
         # (visible after chroot)
         for m in meta.get("mounts", []):
@@ -870,7 +887,27 @@ class ContainerRuntime:
             if ret.stderr:
                 sys.stderr.write(ret.stderr)
             return ret.returncode
-        return subprocess.run(cmd).returncode
+        # Local path: inherited stdio (interactive sessions work without a
+        # pty since the child shares the real terminal). Forward SIGINT/
+        # SIGTERM to the child so podwisp stays alive to reap it and return
+        # the real exit code — the terminal's group SIGINT would otherwise
+        # kill podwisp first and lose it.
+        import signal
+        proc = subprocess.Popen(cmd)
+
+        def _forward(signum, _frame):
+            try:
+                proc.send_signal(signum)
+            except ProcessLookupError:
+                pass
+
+        old_int = signal.signal(signal.SIGINT, _forward)
+        old_term = signal.signal(signal.SIGTERM, _forward)
+        try:
+            return proc.wait()
+        finally:
+            signal.signal(signal.SIGINT, old_int)
+            signal.signal(signal.SIGTERM, old_term)
 
 
 def shlex_quote(s: str) -> str:

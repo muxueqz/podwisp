@@ -14,7 +14,8 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from lib.net import NetworkError  # noqa: E402
-from lib.runtime import ContainerRuntime, RuntimeError_  # noqa: E402
+from lib.runtime import ContainerRuntime, RuntimeError_, \
+    no_such_container_msg  # noqa: E402
 from lib.store import RegistryError, Store  # noqa: E402
 VERSION = "0.1.0"
 
@@ -340,7 +341,53 @@ def cmd_ps(rt: ContainerRuntime, store: Store, args):
               f"{r['CreatedAt']:<20}{r['Status']:<24}{r['Ports']:<20}{r['Names'][0]}")
 
 
+def _tmpl_eval(fmt: str, obj) -> str:
+    """Evaluate a small {{.Field.Sub}} Go-template subset against an inspect
+    object; 'json'/empty/unknown templates fall back to the full JSON dump."""
+    import re
+    if not fmt or fmt == "json":
+        return json.dumps(obj, indent=2)
+    m = re.fullmatch(r"\{\{\.([A-Za-z_][A-Za-z0-9_.]*)\}\}", fmt.strip())
+    if not m:
+        return json.dumps(obj, indent=2)
+    cur = obj
+    for part in m.group(1).split("."):
+        cur = cur.get(part) if isinstance(cur, dict) else None
+    if isinstance(cur, (dict, list)):
+        return json.dumps(cur, indent=2)
+    return "" if cur is None else str(cur)
+
+
+def _port_bindings(ports):
+    """'host:container' / 'ip:host:container' publish specs -> the podman
+    PortBindings/Ports map."""
+    out = {}
+    for p in ports or []:
+        parts = p.split(":")
+        if len(parts) == 2:
+            hip, hport, cport = "", parts[0], parts[1]
+        elif len(parts) == 3:
+            hip, hport, cport = parts
+        else:
+            continue
+        proto = "tcp"
+        if "/" in cport:
+            cport, _, proto = cport.partition("/")
+        out.setdefault(f"{cport}/{proto}", []).append(
+            {"HostIp": hip, "HostPort": hport})
+    return out
+
+
+def _rfc3339(ts):
+    """Unix timestamp -> RFC3339 string ('' when unset)."""
+    if not ts:
+        return ""
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+
+
 def cmd_inspect(rt: ContainerRuntime, store: Store, args):
+    import re
     rest = args.rest
     fmt = None
     typ = None
@@ -361,18 +408,50 @@ def cmd_inspect(rt: ContainerRuntime, store: Store, args):
             typ = rest[i]
         elif a.startswith("-t"):
             typ = a[2:]
+        elif a in ("-a", "--all", "-s", "--size", "-l", "--latest"):
+            pass  # accepted: inspect needs explicit names anyway
         elif a.startswith("-") and a != "--":
             die_usage("inspect", f"Unknown option: {a}")
         else:
             names.append(a)
         i += 1
 
-    if typ == "image" and fmt == "{{.Id}}":
+    if not names:
+        die_usage("inspect", "at least one name is required")
+
+    # ---------- image inspect (podman-shaped) ----------
+    if typ == "image":
+        if fmt == "{{.Id}}":
+            for img in names:
+                print(store.resolve(img))
+            return 0
+        out = []
         for img in names:
             img_id = store.resolve(img)
-            print(img_id)
+            try:
+                oci = (store.image_config(img_id) or {}).get("config") or {}
+            except OSError:
+                oci = {}
+            out.append({
+                "Id": img_id,
+                "RepoTags": [] if re.fullmatch(r"(sha256:)?[0-9a-f]{64}", img)
+                             else [img],
+                "Created": oci.get("created") or "",
+                "Architecture": oci.get("architecture") or "amd64",
+                "Os": oci.get("os") or "linux",
+                "Config": oci.get("config") or {},
+                "Rootfs": {"Type": "layers",
+                           "Layers": (oci.get("rootfs") or {})
+                           .get("diff_ids", [])},
+            })
+        if fmt and fmt != "json" and "{{" in fmt:
+            for obj in out:
+                print(_tmpl_eval(fmt, obj))
+        else:
+            print(json.dumps(out, indent=2))
         return 0
 
+    # ---------- container inspect (podman-shaped) ----------
     ctrs = rt.list()
     if fmt == "{{.State.Status}}":
         for name in names:
@@ -380,21 +459,79 @@ def cmd_inspect(rt: ContainerRuntime, store: Store, args):
             status = rt.status(name) if meta else "unknown"
             print(status)
         return 0
-    # Full JSON array
     out = []
     for name in names:
         meta = ctrs.get(name)
         if not meta:
-            die(f"no such container: {name}")
+            no_such_container(name)
         status = rt.status(name)
+        pid = 0
+        try:
+            st = json.loads(rt._crun("state", name, check=False).stdout
+                            or "{}")
+            pid = int(st.get("pid") or 0)
+        except (ValueError, AttributeError, RuntimeError_):
+            pid = 0
+        try:
+            oci = (store.image_config(meta.get("image") or "")
+                   or {}).get("config") or {}
+        except OSError:
+            oci = {}
+        inner = oci.get("config") or {}
+        port_bindings = _port_bindings(meta.get("ports"))
+        image_ref = meta.get("image_ref") or meta.get("image")
         out.append({
-            "Name": name,
             "Id": name,
-            "State": {"Status": status, "Running": status == "running"},
-            "Image": meta.get("image_ref"),
-            "ImageID": meta["image"],
+            "Created": _rfc3339(meta.get("created_at")),
+            "Path": (meta.get("command") or [""])[0],
+            "Args": (meta.get("command") or [""])[1:],
+            "State": {
+                "Status": status,
+                "Running": status == "running",
+                "Paused": False,
+                "Restarting": False,
+                "OOMKilled": False,
+                "Dead": False,
+                "Pid": pid,
+                "ExitCode": 0,
+                "StartedAt": _rfc3339(meta.get("created_at"))
+                             if status == "running" else "",
+                "FinishedAt": "",
+            },
+            "Image": image_ref,
+            "ImageName": image_ref,
+            "ImageID": meta.get("image"),
+            "Name": "/" + name,
+            "Platform": {"architecture": oci.get("architecture") or "amd64",
+                         "os": oci.get("os") or "linux"},
+            "HostConfig": {
+                "NetworkMode": meta.get("network") or "host",
+                "Binds": [f"{m['source']}:{m['destination']}"
+                          for m in meta.get("mounts", [])],
+                "PortBindings": port_bindings,
+            },
+            "Mounts": [{"Type": "bind", "Source": m["source"],
+                        "Destination": m["destination"],
+                        "RW": bool(m.get("rw", True))}
+                       for m in meta.get("mounts", [])],
+            "NetworkSettings": {
+                "Ports": port_bindings,
+                "Networks": {(meta.get("network") or "host"): {}},
+            },
+            "Config": {
+                "Env": inner.get("Env") or [],
+                "Cmd": inner.get("Cmd"),
+                "Image": image_ref,
+                "WorkingDir": meta.get("cwd") or "/",
+                "Labels": {**(inner.get("Labels") or {}),
+                           **(meta.get("labels") or {})},
+            },
         })
-    print(json.dumps(out, indent=2))
+    if fmt and fmt != "json" and "{{" in fmt:
+        for obj in out:
+            print(_tmpl_eval(fmt, obj))
+    else:
+        print(json.dumps(out, indent=2))
     return 0
 
 
@@ -703,6 +840,12 @@ def die(msg, code=1):
     sys.exit(code)
 
 
+def no_such_container(name: str):
+    """Missing-container error, podman-style: stderr message, exit 125."""
+    print(f"Error: {no_such_container_msg(name)}", file=sys.stderr)
+    sys.exit(125)
+
+
 def die_usage(cmd, msg):
     """CLI errors mirror podman: usage to stderr, exit 125."""
     print(f"podwisp: {msg}", file=sys.stderr)
@@ -894,7 +1037,7 @@ def cmd_network(rt: ContainerRuntime, store: Store, args):
                 die("network disconnect: <network> <container> required")
             meta = rt.get(pos[1])
             if not meta:
-                die(f"no such container: {pos[1]}")
+                no_such_container(pos[1])
             if meta.get("network") == pos[0]:
                 rt.set_network(pos[1], "host")
     except NetworkError as e:
@@ -1081,7 +1224,7 @@ def cmd_port(rt: ContainerRuntime, store: Store, args):
     name = pos[0]
     meta = rt.get(name)
     if not meta:
-        die(f"no such container: {name}")
+        no_such_container(name)
     want = pos[1] if len(pos) > 1 else None
     for p in meta.get("ports", []):
         parts = p.split(":")
@@ -1137,7 +1280,7 @@ def _resolve_container_path(rt: ContainerRuntime, store: Store, name: str,
     """
     meta = rt.get(name)
     if not meta:
-        die(f"no such container: {name}")
+        no_such_container(name)
     rel = os.path.normpath(cpath.lstrip("/"))
     if rel in (".", "/"):
         rel = ""
@@ -1364,7 +1507,7 @@ def cmd_logs(rt: ContainerRuntime, store: Store, args):
         die_usage("logs", "exactly one container name is required")
     name = names[0]
     if not rt.get(name):
-        die(f"no such container: {name}")
+        no_such_container(name)
     log = rt.log_path(name)
     tail_n = None
     if tail is not None:
@@ -1508,7 +1651,7 @@ def cmd_export(rt: ContainerRuntime, store: Store, args):
         die_usage("export", "export -o <file> <container>")
     meta = rt.get(ctr)
     if not meta:
-        die(f"no such container: {ctr}")
+        no_such_container(ctr)
     _overlay_tar(rt, store, meta, os.path.join(rt.bundles, ctr), out)
     return 0
 
@@ -1664,7 +1807,7 @@ def cmd_export(rt: ContainerRuntime, store: Store, args):
         die_usage("export", "export -o <file> <container>")
     meta = rt.get(ctr)
     if not meta:
-        die(f"no such container: {ctr}")
+        no_such_container(ctr)
     _overlay_tar(rt, store, meta, os.path.join(rt.bundles, ctr), out)
     return 0
 
@@ -1733,7 +1876,7 @@ def cmd_commit(rt: ContainerRuntime, store: Store, args):
         die_usage("commit", "commit <container> [<ref>]")
     meta = rt.get(ctr)
     if not meta:
-        die(f"no such container: {ctr}")
+        no_such_container(ctr)
     # Tar the merged rootfs inside nsd (host-side processes cannot see the
     # mount), then apply it into a temp rootfs for the new image.
     bundle = os.path.join(rt.bundles, ctr)

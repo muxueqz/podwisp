@@ -1,5 +1,6 @@
 """Tests for CLI-level pure helpers: flag parsing and the authfile."""
 
+import json
 import os
 import tempfile
 import unittest
@@ -63,6 +64,44 @@ class TestAuthfile(unittest.TestCase):
             f.write("not json {")
         self.addCleanup(os.unlink, path)
         self.assertEqual(podwisp._read_authfile(path), {})
+
+
+class TestInspectHelpers(unittest.TestCase):
+    def test_tmpl_eval(self):
+        obj = {"Id": "c1", "State": {"Status": "running", "Pid": 7}}
+        self.assertEqual(podwisp._tmpl_eval("{{.Id}}", obj), "c1")
+        self.assertEqual(podwisp._tmpl_eval("{{.State.Status}}", obj),
+                         "running")
+        self.assertEqual(podwisp._tmpl_eval("{{.State.Pid}}", obj), "7")
+        self.assertEqual(podwisp._tmpl_eval("{{.State}}", obj),
+                         json.dumps(obj["State"], indent=2))
+        self.assertEqual(podwisp._tmpl_eval("{{.Missing}}", obj), "")
+
+    def test_tmpl_eval_fallbacks(self):
+        obj = {"Id": "c1"}
+        # json and unknown templates fall back to the full dump
+        self.assertEqual(json.loads(podwisp._tmpl_eval("json", obj)), obj)
+        self.assertEqual(json.loads(podwisp._tmpl_eval(None, obj)), obj)
+        self.assertEqual(json.loads(podwisp._tmpl_eval("{{.Bad", obj)), obj)
+
+    def test_port_bindings(self):
+        self.assertEqual(
+            podwisp._port_bindings(["8000:8000"]),
+            {"8000/tcp": [{"HostIp": "", "HostPort": "8000"}]})
+        self.assertEqual(
+            podwisp._port_bindings(["127.0.0.1:5353:5353/udp"]),
+            {"5353/udp": [{"HostIp": "127.0.0.1", "HostPort": "5353"}]})
+        self.assertEqual(podwisp._port_bindings([]), {})
+
+    def test_rfc3339(self):
+        self.assertEqual(podwisp._rfc3339(0), "")
+        self.assertEqual(podwisp._rfc3339(None), "")
+        self.assertIn("+00:00", podwisp._rfc3339(1700000000))
+
+    def test_no_such_container_exit_code(self):
+        with self.assertRaises(SystemExit) as cm:
+            podwisp.no_such_container("web")
+        self.assertEqual(cm.exception.code, 125)
 
 
 if __name__ == "__main__":
