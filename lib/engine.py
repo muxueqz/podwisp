@@ -82,7 +82,8 @@ def list_containers(rt, ctrs=None):
 
 def inspect_container(rt, store, name):
     """Podman-shaped inspect dict; None when the container does not exist."""
-    meta = rt.get(name)
+    get_shared = getattr(rt, "get_shared", None)
+    meta = get_shared(name) if get_shared is not None else rt.get(name)
     if not meta:
         return None
     cname = meta.get("name") or name

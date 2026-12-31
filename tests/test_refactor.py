@@ -1406,3 +1406,48 @@ class TestBuildTolerantParsing(unittest.TestCase):
         self.assertEqual(seen["context"], tmp)
         self.assertEqual(seen["tag"], "myimg")
         self.assertEqual(seen["build_args"], {"MYARG": "fromenv", "X": "1"})
+
+
+class TestStatePeekFastPath(unittest.TestCase):
+    def test_peek_is_cached_object_and_load_still_copies(self):
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        st = ContainerState(tmp)
+        st.put("web", {"name": "web", "status": "created"})
+        self.assertIs(st.peek(), st.peek())
+        loaded = st.load()
+        loaded["web"]["status"] = "MUTATED"
+        self.assertEqual(st.peek()["web"]["status"], "created")
+
+    def test_list_containers_does_not_reload_per_container(self):
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        rt = _fake_runtime(tmp)
+        rt.runtime = "/nonexistent-crun-xyz"
+        ctrs = {}
+        for i in range(500):
+            name = f"c{i}"
+            ctrs[name] = {"name": name, "status": "running",
+                          "network": "host", "aliases": []}
+            os.makedirs(os.path.join(rt.bundles, name), exist_ok=True)
+            sdir = os.path.join(tmp, "crun-root", name)
+            os.makedirs(sdir, exist_ok=True)
+            with open(os.path.join(sdir, "status"), "w") as f:
+                json.dump({"status": "running", "pid": os.getpid()}, f)
+        rt.state.save(ctrs)
+        # warm the cache, then count loads during a full list
+        rt.list()
+        orig_load = rt.state.load
+        calls = []
+        def counting_load():
+            calls.append(1)
+            return orig_load()
+        rt.state.load = counting_load
+        rows = engine.list_containers(rt)
+        self.assertEqual(len(rows), 500)
+        self.assertTrue(all(r["status"] == "running" for r in rows))
+        # one list() load at most; per-container status must not reload
+        self.assertLessEqual(len(calls), 1)
+        # get_shared likewise: no loads
+        calls.clear()
+        for i in range(10):
+            self.assertIsNotNone(rt.get_shared(f"c{i}"))
+        self.assertEqual(calls, [])

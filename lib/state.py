@@ -88,6 +88,23 @@ class ContainerState:
                 self._cache_key, self._cache_data = key, data
         return copy.deepcopy(data)
 
+    def peek(self) -> dict:
+        """The cached containers dict itself — READ-ONLY fast path for
+        lookups (get_shared/inspect/list): no parse, no deepcopy, so a
+        per-container status/inspect loop is O(1) per container instead
+        of O(N) each. Callers must never mutate the result; mutating
+        paths go through load()/update()."""
+        key = self._stat_key()
+        if key is not None:
+            with self._cache_lock:
+                if key == self._cache_key and self._cache_data is not None:
+                    return self._cache_data
+        self.load()  # fills the cache
+        with self._cache_lock:
+            if self._cache_key == key and self._cache_data is not None:
+                return self._cache_data
+        return {}
+
     def save(self, ctrs: dict):
         atomic_write_json(self.path, ctrs, indent=2)
         with self._cache_lock:

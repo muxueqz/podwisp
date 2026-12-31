@@ -252,9 +252,8 @@ class ContainerRuntime:
             self.refresh_network_dns(targets, ctrs=dict(ctrs), running=running)
         self.refresh_hosts_files(ctrs, running)
 
-    def get(self, name: str, ctrs=None):
-        if ctrs is None:
-            ctrs = self._load_containers()
+    @staticmethod
+    def _resolve_from(name: str, ctrs: dict):
         if name in ctrs:
             return ctrs[name]
         # Unique prefix match for the podman-like ids shown by ps (12/64 hex
@@ -267,6 +266,16 @@ class ContainerRuntime:
             if len(hits) == 1:
                 return ctrs[hits[0]]
         return None
+
+    def get(self, name: str, ctrs=None):
+        if ctrs is None:
+            ctrs = self._load_containers()
+        return self._resolve_from(name, ctrs)
+
+    def get_shared(self, name: str):
+        """Read-only meta lookup via the state cache (no deepcopy).
+        The returned dict is shared — callers must not mutate it."""
+        return self._resolve_from(name, self.state.peek())
 
     def require(self, name: str):
         """(canon_name, meta) for a ref, or raise NoSuchContainerError.
@@ -282,6 +291,12 @@ class ContainerRuntime:
     def _canon(self, name: str, ctrs=None) -> str:
         """Real container name for a ref: exact match, else the unique hex
         id prefix shown by ps. Bundle/crun-state paths are keyed by it."""
+        # Fast path: an existing bundle dir named exactly `name` proves it
+        # is already canonical (bundle dirs are keyed by container name),
+        # skipping the state load entirely — this keeps per-container
+        # status loops O(1) instead of deepcopying the whole table.
+        if ctrs is None and os.path.isdir(os.path.join(self.bundles, name)):
+            return name
         if ctrs is None:
             ctrs = self._load_containers()
         if name in ctrs:
