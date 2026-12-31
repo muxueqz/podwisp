@@ -14,11 +14,11 @@
 ## 架构地图（真实入口）
 
 - `podwisp.py`：只做 `main()`、COMMANDS 表、`_Lazy` 延迟初始化、远程转发、帮助打印；命令实现不在这里
-- `lib/commands/{container,image,network,auth}.py`：命令实现（经表分发；`cmd_container` 懒导入 COMMANDS 避免循环）
+- `lib/commands/`：CLI 命令实现（`__init__.py` 是唯一注册表；container/image 为 facade，实现拆在 container_{lifecycle,query,fs}.py、exec.py、image_{query,build,transfer}.py；`cmd_container` 懒导入 COMMANDS 避免循环）
 - `lib/cliutil.py`：die/die_error/die_usage、组子命令分发、统一 flag 解析（`_parse_simple_flags`）、帮助/用法表
 - `lib/engine.py`：CLI 与 serve 共用的只读模型（inspect/list/模板渲染）+ 生命周期写操作（start/stop/restart/wait/remove）
 - `lib/state.py`：containers.json 唯一真相与唯一写入方（原子写、flock、可重入事务、按 stat 缓存）
-- `lib/runtime.py`：OCI 运行时（crun 默认）、overlay、netns、exec-chroot；`lib/store.py`：OCI pull/流式解包/ref/镜像；`lib/build.py`：Dockerfile 解释器；`lib/net.py`：nsd keeper、pasta/netavark/CNI、aardvark
+- `lib/runtime/` 包：OCI 运行时（`core` 状态/查询、`lifecycle` 生命周期、`exec` chroot 执行、`oci` spec 构造、`netops` 网络编排）；`lib/store/` 包：`core` 本地镜像/ref/卷、`registry` pull/auth、`reference` 引用解析、`tarstream` 流式解包；`lib/net/` 包：`nsd`、`aardvark`、`backends`(netavark/CNI)、`config`；`lib/build.py`：Dockerfile 解释器
 - `lib/config.py`：config.toml 单次缓存读、run_root 解析、proxy 设置（三者同源）
 - `podwisp_serve.py`：Docker Engine API 兼容接口；状态挂在 `UnixHTTPServer` 实例上，不要用类属性
 
@@ -38,8 +38,8 @@
 - `Store.image_config()` 返回深拷贝可安全修改；config.json 被 build 覆写时缓存靠 stat 变化失效
 - 生成的 shell 脚本字符串：路径一律经 `lib.util.shq`，overlay 选项串整体引用；路径含空格时裸拼接必然出错
 - 版本号单一来源：`lib/__init__.py` 的 `__version__`（`podwisp.VERSION` 与 `build.py` 均引用它，`pyproject.toml` 用 dynamic attr 读取）
-- `build.py` 的 `STAGED` 列表决定 zipapp 内容：新增顶层模块/包必须加进去，否则发布包缺文件
-- 网络路径（nsd keeper/netns 归属）依赖 rootless 嵌套约束，改 `lib/net.py` 前先读文件头设计说明，pasta 是默认路径
+- `build.py` 的 `STAGED` 列表决定 zipapp 内容：新增顶层模块/包必须加进去，否则发布包缺文件；`pyproject.toml` 用 `packages.find include=["lib*"]` 自动收录子包（新增 `lib/` 子包后需 pip 安装冒烟）
+- 网络路径（nsd keeper/netns 归属）依赖 rootless 嵌套约束，改 `lib/net/`（尤其 `nsd.py`/`aardvark.py`）前先读 `lib/net/__init__.py` 头部设计说明，pasta 是默认路径
 
 ## 测试与验证习惯
 
