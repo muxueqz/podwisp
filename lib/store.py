@@ -157,6 +157,21 @@ class Store:
         except urllib.error.HTTPError as e:
             if e.code != 401:
                 return False
+            # Authfile credentials (written by `podwisp login`) take
+            # precedence over the anonymous Bearer flow; keys are matched as
+            # substrings of the base URL (e.g. "docker.io" matches
+            # https://index.docker.io).
+            af = os.environ.get("PODWISP_AUTHFILE") or os.path.join(
+                self.root, "auth.json")
+            try:
+                with open(af) as f:
+                    auths = (json.load(f).get("auths") or {})
+            except (OSError, ValueError):
+                auths = {}
+            for host, ent in auths.items():
+                if host in base and ent.get("auth"):
+                    headers["Authorization"] = "Basic " + ent["auth"]
+                    return True
             www = e.headers.get("WWW-Authenticate", "")
             # Example: Bearer realm="https://auth.docker.io/token",service="registry.docker.io",...
             import re

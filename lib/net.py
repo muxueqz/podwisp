@@ -232,6 +232,146 @@ def start_keeper(run_root: str, name: str, ovl_opts: dict,
     }
 
 
+def dns_config_dir(run_root: str, netname: str) -> str:
+    d = os.path.join(run_root, "dns", netname)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def netns_joinable_from_nsd(run_root: str, pid_file: str) -> bool:
+    """从 nsd 上下文探测 netns 可进入性。
+
+    nsd 重启后其 user-ns 变更,旧 DNS 服务的 netns 归属旧 user-ns,
+    nsd 内 setns 会 EPERM;而 host 侧的 /proc ns 文件 open 不受限,
+    存活检查会被骗过,故必须在 nsd 内实测。
+    """
+    import time
+    try:
+        with open(pid_file) as f:
+            sp = f.read().strip()
+    except OSError:
+        return False
+    if not sp:
+        return False
+    state = os.path.dirname(pid_file)
+    probe = os.path.join(state, "join-probe.sh")
+    with open(probe, "w") as f:
+        f.write(f"nsenter --net=/proc/{sp}/ns/net -- true 2>/dev/null "
+                "&& echo JOIN-OK\n")
+    log = probe + ".log"
+    try:
+        os.unlink(log)
+    except OSError:
+        pass
+    run_in_nsd(run_root, probe, log)
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        try:
+            if "JOIN-OK" in open(log).read():
+                return True
+        except OSError:
+            pass
+        time.sleep(0.1)
+    return False
+
+
+def refresh_aardvark(run_root: str, netname: str, entries, port: int = 53,
+                     force: bool = False):
+    """写入网络 DNS 配置(aardvark 文本行格式)并确保 aardvark 在共享
+    netns 内常驻(127.0.0.1:<port>,容器经 resolv.conf 指向 127.0.0.1)。
+
+    entries: [(container_id, [names...])] —— 仅 running 容器。
+    配置变更通过 SIGHUP 热加载(aardvark 原生支持)。
+    """
+    import time
+    import signal
+    d = dns_config_dir(run_root, netname)
+    lines = ["127.0.0.1"]
+    for cid, names in entries:
+        # <id> <ipv4> <ipv6 空 = 两空格> <names 逗号分隔>
+        lines.append(f"{cid} 127.0.0.1  {','.join(names)}")
+    with open(os.path.join(d, netname), "w") as f:
+        f.write("\n".join(lines) + "\n")
+
+    state = os.path.join(run_root, "netns", f"net-{netname}")
+    os.makedirs(state, exist_ok=True)
+    pid_file = os.path.join(state, "aardvark.pid")
+    if force:
+        # 强制重启:nsd 重启后旧服务的 netns 归属旧 user-ns,nsd 内不可进
+        try:
+            with open(pid_file) as f:
+                os.kill(int(f.read().strip()), signal.SIGKILL)
+        except (OSError, ValueError):
+            pass
+        try:
+            os.unlink(pid_file)
+        except OSError:
+            pass
+    pid = None
+    if os.path.isfile(pid_file):
+        try:
+            with open(pid_file) as f:
+                pid = int(f.read().strip())
+            # ns 文件可打开才算存活(僵尸进程的 ns 文件 open 会 EPERM)
+            fd = os.open(f"/proc/{pid}/ns/net", os.O_RDONLY)
+            os.close(fd)
+            os.kill(pid, 0)
+        except (OSError, ValueError):
+            pid = None
+    if pid:
+        try:
+            os.kill(pid, signal.SIGHUP)
+            return {"netns": f"/proc/{pid}/ns/net", "pid": pid}
+        except OSError:
+            pid = None
+    aar = _bin("aardvark-dns")
+    script = os.path.join(state, "aardvark.sh")
+    with open(script, "w") as f:
+        # netns 归属关键:在 nsd 的 user-ns 内 unshare --net,新 netns 由该
+        # user-ns 拥有 → mapped root 可绑 53(直接在宿主 netns 绑会被拒);
+        # 容器同属 nsd user-ns,可 setns 加入。pasta 为该 netns 提供出站
+        # 连通(aardvark 上游转发依赖),并保持常驻。
+        f.write("unshare --net -- sh -c "
+                f"'ip link set lo up 2>/dev/null || true; "
+                f"echo $$ > {pid_file}; "
+                f"exec {aar} --config {d} --port {port} run' &\n"
+                "sleep 0.5\n"
+                "NP=$(cat " + pid_file + ")\n"
+                "pasta --netns /proc/$NP/ns/net --no-pidns --config-net "
+                ">/dev/null 2>&1 &\n"
+                "wait\n")
+    run_in_nsd(run_root, script, os.path.join(state, "aardvark.log"))
+    deadline = time.time() + 2.5
+    while time.time() < deadline:
+        try:
+            with open(pid_file) as f:
+                pid = int(f.read().strip())
+            fd = os.open(f"/proc/{pid}/ns/net", os.O_RDONLY)
+            os.close(fd)
+            os.kill(pid, 0)
+            break
+        except (OSError, ValueError):
+            time.sleep(0.1)
+            pid = None
+    if pid:
+        # 存活宽限确认:aardvark 的 child 失败时主进程会延迟 ~2s 退出并留下
+        # 僵尸,其 /proc/<pid>/ns/net 会让容器 setns 报 EPERM;宽限复查后
+        # 仍存活才采信
+        time.sleep(2.5)
+        try:
+            fd = os.open(f"/proc/{pid}/ns/net", os.O_RDONLY)
+            os.close(fd)
+            os.kill(pid, 0)
+        except OSError:
+            pid = None
+    if pid:
+        return {"netns": f"/proc/{pid}/ns/net", "pid": pid, "impl": "aardvark"}
+    raise NetworkError(
+        f"aardvark-dns failed to start for network {netname} "
+        f"(need podman's aardvark-dns; see "
+        f"{os.path.join(state, 'aardvark.log')})")
+
+
 def wait_netns_ready(netns_path: str, timeout: float = 3.0) -> bool:
     import time
     deadline = time.time() + timeout

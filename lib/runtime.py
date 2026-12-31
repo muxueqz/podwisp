@@ -84,6 +84,75 @@ class ContainerRuntime:
         """Persistent container stdout/stderr (podman logs source)."""
         return os.path.join(self.bundles, name, "container.log")
 
+    def refresh_hosts_files(self):
+        """容器内 DNS(host 网络路径):把同组 running 容器的名称/别名
+        → 127.0.0.1 写入每个容器 upper 的 /etc/hosts 受管块。
+        create 与 start 后全量刷新;用户自定义网络走 aardvark-dns。"""
+        ctrs = self._load_containers()
+        entries = []
+        for cname, meta in ctrs.items():
+            if meta.get("network", "host") != "host":
+                continue
+            if self.status(cname) != "running":
+                continue
+            entries.append(("127.0.0.1", [cname] + list(meta.get("aliases") or [])))
+        begin = "# podwisp-dns-begin"
+        end = "# podwisp-dns-end"
+        for cname, meta in ctrs.items():
+            if meta.get("network", "host") != "host":
+                continue
+            hosts_path = os.path.join(self.bundles, cname, "upper", "etc", "hosts")
+            try:
+                base = ""
+                if os.path.isfile(hosts_path):
+                    with open(hosts_path) as f:
+                        base = f.read()
+                kept, in_block = [], False
+                for line in base.splitlines():
+                    if line.strip() == begin:
+                        in_block = True
+                        continue
+                    if line.strip() == end:
+                        in_block = False
+                        continue
+                    if not in_block:
+                        kept.append(line)
+                block = [begin] + [f"{ip} {' '.join(ns)}" for ip, ns in entries] \
+                    + [end]
+                with open(hosts_path, "w") as f:
+                    f.write("\n".join(kept + block) + "\n")
+            except OSError:
+                continue
+
+    def refresh_network_dns(self, netname: str = None):
+        """同步用户网络的 aardvark 配置(共享 netns 回退路径):
+        running 容器(containers.json + bundle meta 双源)→ 每网络一个
+        配置文件,SIGHUP 热加载。netavark 路径由每次 setup 自行维护。"""
+        nets = net.load_networks(self.run_root)
+        targets = [netname] if netname else list(nets)
+        for nname in targets:
+            if nname not in nets:
+                continue
+            ctrs = self._load_containers()
+            if os.path.isdir(self.bundles):
+                for fname in os.listdir(self.bundles):
+                    mpath = os.path.join(self.bundles, fname, "meta.json")
+                    if os.path.isfile(mpath) and fname not in ctrs:
+                        try:
+                            with open(mpath) as f:
+                                ctrs[fname] = json.load(f)
+                        except (OSError, ValueError):
+                            pass
+            entries = []
+            for cname, meta in ctrs.items():
+                if meta.get("network") != nname:
+                    continue
+                if self.status(cname) != "running":
+                    continue
+                entries.append((cname,
+                                [cname] + list(meta.get("aliases") or [])))
+            net.refresh_aardvark(self.run_root, nname, entries)
+
     def get(self, name: str):
         return self._load_containers().get(name)
 
@@ -262,8 +331,13 @@ class ContainerRuntime:
                 # which already IS the target user ns (setns to it = EINVAL)
                 spec["linux"]["namespaces"] += [
                     {"type": "network", "path": ns["netns"]},
-                    {"type": "mount", "path": ns["mntns"]},
                 ]
+                if ns.get("mntns"):
+                    # keeper 路径:overlay 由 keeper 挂载,显式加入其 mount ns;
+                    # 共享 netns 路径无 keeper,继承 nsd 上下文即可
+                    spec["linux"]["namespaces"] += [
+                        {"type": "mount", "path": ns["mntns"]},
+                    ]
         with open(os.path.join(bundle, "config.json"), "w") as f:
             json.dump(spec, f, indent=2)
 
@@ -290,44 +364,101 @@ class ContainerRuntime:
             os.makedirs(merged, exist_ok=True)
             state = os.path.join(self.run_root, "netns", name)
             keeper = None
-            if net_cfg["driver"] in ("netavark", "bridge"):
-                # netavark must run inside the container's user ns (a
-                # host-side setns into a foreign user ns is denied), so the
-                # setup command is chained into the keeper itself
-                nv_cmd = net.netavark_prepare(net_cfg, name,
-                                              args.get("ports", []), state)
-                keeper = net.start_keeper(
-                    self.run_root, name,
-                    {"lower": self.store.image_dir(image_id) + "/rootfs",
-                     "upper": os.path.join(bundle, "upper"),
-                     "work": os.path.join(bundle, "work"),
-                     "merged": merged},
-                    netavark_cmd=nv_cmd)
-                out = os.path.join(state, "netavark-out.json")
-                deadline = time.time() + 5
-                while not os.path.exists(out) and time.time() < deadline:
-                    if keeper["pid"] and not os.path.exists(f"/proc/{keeper['pid']}"):
-                        break
-                    time.sleep(0.1)
-                if not os.path.exists(out):
-                    try:
-                        with open(os.path.join(state, "netavark.log")) as f:
-                            err = f.read().strip()
-                    except OSError:
-                        err = "no output"
-                    raise RuntimeError_(
-                        f"netavark setup failed: {err or 'keeper exited'}")
-            else:
-                keeper = net.start_keeper(
-                    self.run_root, name,
-                    {"lower": self.store.image_dir(image_id) + "/rootfs",
-                     "upper": os.path.join(bundle, "upper"),
-                     "work": os.path.join(bundle, "work"),
-                     "merged": merged})
-                if net_cfg["driver"] == "cni":
-                    net.cni_add(net_cfg, keeper, name, args.get("ports", []))
-            args["ns"] = keeper
-            args["net_driver"] = net_cfg["driver"]
+            netavark_ok = False
+            if net_cfg["driver"] in ("netavark", "bridge") and \
+                    os.path.isfile(net._bin("netavark")):
+                try:
+                    # netavark must run inside the container's user ns (a
+                    # host-side setns into a foreign user ns is denied), so
+                    # the setup command is chained into the keeper itself
+                    nv_cmd = net.netavark_prepare(net_cfg, name,
+                                                  args.get("ports", []),
+                                                  state)
+                    keeper = net.start_keeper(
+                        self.run_root, name,
+                        {"lower": self.store.image_dir(image_id) + "/rootfs",
+                         "upper": os.path.join(bundle, "upper"),
+                         "work": os.path.join(bundle, "work"),
+                         "merged": merged},
+                        netavark_cmd=nv_cmd)
+                    out = os.path.join(state, "netavark-out.json")
+                    deadline = time.time() + 5
+                    while not os.path.exists(out) and time.time() < deadline:
+                        if keeper["pid"] and not os.path.exists(
+                                f"/proc/{keeper['pid']}"):
+                            break
+                        time.sleep(0.1)
+                    if not os.path.exists(out):
+                        try:
+                            with open(os.path.join(state, "netavark.log")) as f:
+                                err = f.read().strip()
+                        except OSError:
+                            err = "no output"
+                        raise RuntimeError_(
+                            f"netavark setup failed: {err or 'keeper exited'}")
+                    # aardvark:netavark setup 已写 DNS 配置并拉起 aardvark(-a);
+                    # 容器 resolv.conf 指向其 dns_server_ips(网关 IP)
+                    with open(out) as f:
+                        dns_ips = (json.load(f).get("dns_server_ips") or [])
+                    if not dns_ips:
+                        raise RuntimeError_("netavark output has no "
+                                            "dns_server_ips")
+                    with open(os.path.join(bundle, "upper", "etc",
+                                           "resolv.conf"), "w") as f:
+                        f.write("".join(f"nameserver {ip}\n" for ip in dns_ips))
+                    netavark_ok = True
+                except (RuntimeError_, OSError, ValueError) as e:
+                    # 嵌套环境 setns 被禁等:回退共享 netns + aardvark
+                    import sys as _sys
+                    print(f"podwisp: netavark setup unavailable ({e}); "
+                          f"falling back to shared netns + aardvark-dns",
+                          file=_sys.stderr)
+                    if keeper and keeper.get("pid"):
+                        net.stop_keeper(keeper["pid"])
+                    keeper = None
+                    netavark_ok = False
+            if not netavark_ok:
+                # 共享 netns 回退:每网络一个 netns(网络级 DNS 服务常驻
+                # 127.0.0.1:53)。容器不经 config.json 声明 netns(crun 对
+                # ns 文件的 open 在嵌套环境会 EPERM),由 start 脚本先
+                # setns 再 crun,进程继承该 netns
+                dns_pid_file = os.path.join(self.run_root, "netns",
+                                            f"net-{args['network']}",
+                                            "aardvark.pid")
+                force = not net.netns_joinable_from_nsd(self.run_root,
+                                                        dns_pid_file)
+                try:
+                    net.refresh_aardvark(self.run_root, args["network"], [],
+                                         force=force)
+                except net.NetworkError as e:
+                    # aardvark 不可用(如嵌套沙箱内其 child 无法运行)→
+                    # 降级 host 网络 + hosts 注入(已验证路径),容器保持可用
+                    print(f"podwisp: {e}; falling back to host networking "
+                          f"+ hosts injection", file=sys.stderr)
+                    args["network"] = "host"
+                else:
+                    if force:
+                        # 同网络其他容器 join 的旧 netns 已随旧服务失效 →
+                        # 全部重启以重新加入新 netns(best-effort,失败不
+                        # 阻断创建)
+                        for cname, m in self._load_containers().items():
+                            if (cname != name
+                                    and m.get("network") == args["network"]
+                                    and m.get("net_driver") == "shared"
+                                    and self.status(cname) == "running"):
+                                try:
+                                    self.stop(cname)
+                                    self.start(cname)
+                                except Exception:
+                                    pass
+                    args["ns"] = None
+                    args["net_driver"] = "shared"
+                    with open(os.path.join(bundle, "upper", "etc",
+                                           "resolv.conf"), "w") as f:
+                        f.write("nameserver 127.0.0.1\n")
+            if keeper and netavark_ok:
+                args["ns"] = keeper
+                args["net_driver"] = net_cfg["driver"]
         elif self.overlay_ok and args.get("network", "host") == "host":
             # host network: the overlay is mounted at startup inside the
             # unshare user+mount ns
@@ -375,10 +506,15 @@ class ContainerRuntime:
             # 与 _build_spec 的 cwd 同优先级：CLI -w > 镜像 WorkingDir > /
             "cwd": args.get("workdir")
                    or (image_cfg.get("config") or {}).get("WorkingDir") or "/",
+            "aliases": args.get("aliases") or [],
         }
         os.makedirs(bundle, exist_ok=True)
         with open(self._meta_path(name), "w") as f:
             json.dump(meta, f, indent=2)
+        # 容器内 DNS:host 网络走 /etc/hosts 受管块(同组 running 容器名/别名)
+        if meta.get("net_driver") == "shared":
+            self.refresh_network_dns(meta["network"])
+        self.refresh_hosts_files()
         ctrs[name] = meta
         self._save_containers(ctrs)
         return name
@@ -407,14 +543,42 @@ class ContainerRuntime:
         bundle = os.path.join(self.bundles, name)
         state = os.path.join(self.run_root, "netns", name)
         os.makedirs(state, exist_ok=True)
+        if meta.get("net_driver") == "shared":
+            # 预检:nsd 重启后其 user-ns 变更,旧 DNS 服务的 netns 会
+            # setns EPERM(host 侧 open 不受限)→ 不可进入则强制重启
+            dns_pid_file = os.path.join(self.run_root, "netns",
+                                        f"net-{meta['network']}",
+                                        "aardvark.pid")
+            if not net.netns_joinable_from_nsd(self.run_root, dns_pid_file):
+                net.refresh_aardvark(self.run_root, meta["network"],
+                                     [(name, [name] + list(meta.get("aliases")
+                                                           or []))],
+                                     force=True)
+                # 同网络其他容器 join 的旧 netns 已随旧服务失效 → 全部
+                # 重启以重新加入新 netns(本容器随后正常 start)
+                for cname, m in self._load_containers().items():
+                    if (cname != name
+                            and m.get("network") == meta["network"]
+                            and m.get("net_driver") == "shared"
+                            and self.status(cname) == "running"):
+                        self.stop(cname)
+                        self.start(cname)
         script_lines = []
         keeper = meta.get("keeper")
         if keeper and meta["network"] != "host":
-            # the keeper's overlay is already mounted; join its netns
             if meta.get("net_driver") == "pasta":
+                # the keeper's overlay is already mounted; join its netns
                 script_lines.append(_shlex.join(
                     ["pasta", "--netns", keeper["netns"], "--no-pidns",
                      "--config-net", *net.parse_ports(meta.get("ports", []))]))
+            elif meta.get("net_driver") == "shared":
+                # 共享 netns:overlay 在 nsd 上下文挂载;netns 的进入由下方
+                # crun 行的 nsenter 完成(config.json 不声明 network ns,
+                # 规避嵌套环境 crun 对 ns 文件 open 的 EPERM)
+                ovl = (f"lowerdir={self.store.image_dir(meta['image'])}/rootfs,"
+                       f"upperdir={bundle}/upper,workdir={bundle}/work,userxattr")
+                script_lines.append(
+                    f"mount -t overlay overlay -o {ovl} {bundle}/rootfs || exit 1")
         else:
             # host network: mount the overlay inside nsd before crun
             script_lines.append(
@@ -422,6 +586,11 @@ class ContainerRuntime:
                 f"lowerdir={self.store.image_dir(meta['image'])}/rootfs,"
                 f"upperdir={bundle}/upper,workdir={bundle}/work,userxattr "
                 f"{bundle}/rootfs || exit 1")
+        # stop-then-start 流程:crun 状态残留(stopped/created)会让 run 报
+        # already exists,先清掉状态再 run(config.json 保留在 bundle 中)
+        st = self.status(name)
+        if st in ("stopped", "created"):
+            self._crun("delete", name, check=False)
         crun_cmd = self._crun_cmd("run", "--detach", "--bundle", bundle, name)
         # 容器 stdout/stderr 持久化（podman logs）：经 stamper 逐行打
         # RFC3339 时间戳后追加到 container.log（重启累积）。管道写端由容器
@@ -435,9 +604,21 @@ class ContainerRuntime:
                         ".isoformat(timespec='seconds')\n"
                         "    sys.stdout.buffer.write(ts.encode() + b' ' + line)\n"
                         "    sys.stdout.buffer.flush()\n")
-        script_lines.append(_shlex.join(crun_cmd) + " 2>&1 | python3 "
-                            + _shlex.quote(stamper) + " >> "
-                            + _shlex.quote(self.log_path(name)))
+        crun_pipe = (_shlex.join(crun_cmd) + " 2>&1 | python3 "
+                     + _shlex.quote(stamper) + " >> "
+                     + _shlex.quote(self.log_path(name)))
+        if meta.get("net_driver") == "shared":
+            # python setns 只影响 python 子进程自身,sh/crun 不继承 → 用
+            # nsenter setns 自身后 exec crun(overlay 挂载在 nsd 的 mount
+            # ns,nsenter --net 仅改 net ns,挂载保持可见)
+            pid_file = os.path.join(self.run_root, "netns",
+                                    f"net-{meta['network']}", "aardvark.pid")
+            script_lines.append(
+                "NS_PID=$(cat " + pid_file + "); "
+                "nsenter --net=/proc/$NS_PID/ns/net -- sh -c "
+                + _shlex.quote(crun_pipe))
+        else:
+            script_lines.append(crun_pipe)
         script_path = os.path.join(state, "start.sh")
         with open(script_path, "w") as f:
             f.write("\n".join(script_lines) + "\n")
@@ -454,6 +635,10 @@ class ContainerRuntime:
         meta["status"] = "running"
         ctrs[name] = meta
         self._save_containers(ctrs)
+        if meta.get("net_driver") == "shared":
+            self.refresh_network_dns(meta["network"])
+        # 新容器就位后刷新同组 hosts(晚起容器立即可被解析)
+        self.refresh_hosts_files()
 
     def foreground_cmd(self, name: str) -> list:
         """Foreground run: returns the start command (host uses the unshare
@@ -504,6 +689,53 @@ class ContainerRuntime:
         ctrs = self._load_containers()
         ctrs.pop(name, None)
         self._save_containers(ctrs)
+        # 共享 netns 网络的 aardvark 条目随容器删除同步;hosts 受管块亦刷新
+        self.refresh_network_dns()
+        self.refresh_hosts_files()
+
+    def set_network(self, name: str, network: str):
+        """network connect/disconnect(仅停止中容器):更新 meta 的 network。"""
+        ctrs = self._load_containers()
+        meta = ctrs.get(name)
+        if not meta:
+            raise RuntimeError_(f"no such container: {name}")
+        if self.status(name) == "running":
+            raise RuntimeError_(
+                f"cannot change network of running container: {name} "
+                f"(stop it first)")
+        meta["network"] = network
+        self._save_containers(ctrs)
+        with open(self._meta_path(name), "w") as f:
+            json.dump(meta, f, indent=2)
+        self.refresh_network_dns()
+        self.refresh_hosts_files()
+
+    def rename(self, old: str, new: str):
+        """重命名停止中的容器:bundle 目录 + crun 状态 + 状态文件同步。"""
+        ctrs = self._load_containers()
+        meta = ctrs.get(old)
+        if not meta:
+            raise RuntimeError_(f"no such container: {old}")
+        if self.status(old) == "running":
+            raise RuntimeError_(f"cannot rename running container: {old}")
+        if new in ctrs:
+            raise RuntimeError_(f"container name already in use: {new}")
+        meta["name"] = new
+        ctrs[new] = ctrs.pop(old)
+        self._save_containers(ctrs)
+        old_bundle = os.path.join(self.bundles, old)
+        new_bundle = os.path.join(self.bundles, new)
+        if os.path.isdir(old_bundle):
+            os.rename(old_bundle, new_bundle)
+        with open(self._meta_path(new), "w") as f:
+            json.dump(meta, f, indent=2)
+        old_state = os.path.join(self.run_root, "crun-root", old)
+        if os.path.isdir(old_state):
+            try:
+                os.rename(old_state,
+                          os.path.join(self.run_root, "crun-root", new))
+            except OSError:
+                shutil.rmtree(old_state, ignore_errors=True)
 
     def exec(self, name: str, command: list, env=None, workdir=None) -> int:
         """exec: rebuild the container's mount view (overlay + binds inside an
@@ -533,7 +765,7 @@ class ContainerRuntime:
                            "/usr/sbin:/usr/bin:/sbin:/bin")
 
         lines = []
-        if self.overlay_ok:
+        if self.overlay_ok and meta.get("image"):
             img_dir = self.store.image_dir(meta["image"])
             ovl = (f"lowerdir={img_dir}/rootfs,upperdir={bundle}/upper,"
                    f"workdir={bundle}/work,userxattr")
@@ -564,6 +796,47 @@ class ContainerRuntime:
              f"{shlex_join(command)}")
         cmd = ["unshare", "--user", "--map-root-user", "--mount",
                "--", "sh", "-c", inner]
+        if meta.get("net_driver") == "shared":
+            # 预检:DNS 服务可能因 nsd/churn 失效 → 不可进入则强制重启
+            pid_file = os.path.join(self.run_root, "netns",
+                                    f"net-{meta['network']}", "aardvark.pid")
+            if not net.netns_joinable_from_nsd(self.run_root, pid_file):
+                net.refresh_aardvark(self.run_root, meta["network"],
+                                     [(name, [name])], force=True)
+            # 共享 netns:宿主侧无法 setns(网络归 nsd user-ns)→ 在 nsd 内
+            # nsenter 进网络 netns 后执行;输出走日志,结束标记回传退出码
+            state = os.path.join(self.run_root, "netns", name)
+            os.makedirs(state, exist_ok=True)
+            script_path = os.path.join(state, "exec.sh")
+            log_path = script_path + ".log"
+            done = script_path + ".done"
+            try:
+                os.unlink(done)
+            except OSError:
+                pass
+            with open(script_path, "w") as f:
+                f.write("NS_PID=$(cat " + pid_file + "); "
+                        "nsenter --net=/proc/$NS_PID/ns/net -- "
+                        "unshare --user --map-root-user --mount -- sh -c "
+                        + shlex_quote(inner) + "\n"
+                        "echo $? > " + done + "\n")
+            net.run_in_nsd(self.run_root, script_path, log_path)
+            import time as _t
+            deadline = _t.time() + 60
+            code = 1
+            while _t.time() < deadline:
+                if os.path.exists(done):
+                    try:
+                        code = int(open(done).read().strip())
+                    except (OSError, ValueError):
+                        code = 1
+                    break
+                _t.sleep(0.1)
+            try:
+                sys.stdout.write(open(log_path).read())
+            except OSError:
+                pass
+            return code
         # Serving (remote) execution needs the child output relayed to the client
         if getattr(self, "capture_output", False):
             ret = subprocess.run(cmd, capture_output=True, text=True)

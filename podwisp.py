@@ -74,13 +74,25 @@ def load_config():
     return cfg
 
 
+def _parse_network_opts(spec: str):
+    """'<net>:alias=a,b' -> (net, [a, b]);compose 的服务别名经此捕获。"""
+    netname, sep, opts = spec.partition(":")
+    aliases = []
+    if sep:
+        for opt in opts.split(","):
+            k, _, v = opt.partition("=")
+            if k.strip() == "alias" and v:
+                aliases.extend(x for x in v.split(",") if x)
+    return (netname or "host"), aliases
+
+
 def parse_run_args(argv: list) -> dict:
     """Manually parse run/create flags (tolerant of podman/docker style)."""
     args = {
         "detach": False, "rm": False, "name": None, "network": "host",
         "env": [], "mounts": [], "command": [], "workdir": None,
         "image_ref": None, "hostname": None, "pod": None, "ports": [],
-        "labels": {},
+        "labels": {}, "aliases": [],
     }
     i = 0
     while i < len(argv):
@@ -97,11 +109,12 @@ def parse_run_args(argv: list) -> dict:
         elif a in ("--network", "--net"):
             i += 1
             # podman network mode may carry options: "<net>:alias=x" → net
-            args["network"] = argv[i].split(":")[0]
+            args["network"], args["aliases"] = _parse_network_opts(argv[i])
         elif a == "--network=host" or a == "--net=host":
             args["network"] = "host"
         elif a.startswith("--network=") or a.startswith("--net="):
-            args["network"] = a.split("=", 1)[1].split(":")[0]
+            args["network"], args["aliases"] = _parse_network_opts(
+                a.split("=", 1)[1])
         elif a in ("--entrypoint",) and args["image_ref"] is None:
             i += 1
             args["entrypoint"] = argv[i]
@@ -841,6 +854,16 @@ def cmd_network(rt: ContainerRuntime, store: Store, args):
                 die(f"no such network: {rest[1]}")
             del nets[rest[1]]
             net.save_networks(rt.run_root, nets)
+            # 共享 netns 回退:随网络删除停掉其 aardvark keeper(释放 netns)
+            import signal as _signal
+            pid_file = os.path.join(rt.run_root, "netns",
+                                    f"net-{rest[1]}", "aardvark.pid")
+            try:
+                with open(pid_file) as f:
+                    os.kill(int(f.read().strip()), _signal.SIGTERM)
+                os.unlink(pid_file)
+            except (OSError, ValueError):
+                pass
         elif sub == "inspect":
             name = rest[1] if len(rest) > 1 else die("network inspect: name required")
             nets = net.load_networks(rt.run_root)
@@ -850,6 +873,24 @@ def cmd_network(rt: ContainerRuntime, store: Store, args):
         elif sub in ("exists",):
             name = rest[1] if len(rest) > 1 else ""
             return 0 if name in net.load_networks(rt.run_root) else 1
+        elif sub == "connect":
+            # network connect <network> <container> [--alias a]
+            pos = [a for a in rest[1:] if not a.startswith("-")]
+            if len(pos) < 2:
+                die("network connect: <network> <container> required")
+            netname, cname = pos[0], pos[1]
+            if netname not in net.load_networks(rt.run_root):
+                die(f"no such network: {netname}")
+            rt.set_network(cname, netname)
+        elif sub == "disconnect":
+            pos = [a for a in rest[1:] if not a.startswith("-")]
+            if len(pos) < 2:
+                die("network disconnect: <network> <container> required")
+            meta = rt.get(pos[1])
+            if not meta:
+                die(f"no such container: {pos[1]}")
+            if meta.get("network") == pos[0]:
+                rt.set_network(pos[1], "host")
     except NetworkError as e:
         die(str(e))
     return 0
@@ -971,6 +1012,266 @@ def cmd_volume(rt: ContainerRuntime, store: Store, args):
     elif sub == "exists":
         name = rest[1] if len(rest) > 1 else ""
         return 0 if os.path.isdir(store.volume_path(name)) else 1
+    return 0
+
+
+def cmd_tag(rt: ContainerRuntime, store: Store, args):
+    """podman tag:给已有镜像追加引用。"""
+    refs = [a for a in args.rest if not (a.startswith("-") and a != "--")]
+    if len(refs) < 2:
+        die_usage("tag", "tag <image> <new-ref>...")
+    src = refs[0]
+    ref_file = os.path.join(store.refs, src.replace("/", "_"))
+    if os.path.isfile(ref_file):
+        with open(ref_file) as f:
+            img_id = f.read().strip()
+    else:
+        hexpart = src.removeprefix("sha256:").lower()
+        img_dir = os.path.join(store.images,
+                               ("sha256:" + hexpart).replace(":", "_"))
+        if len(hexpart) == 64 and \
+                all(c in "0123456789abcdef" for c in hexpart) and \
+                os.path.isdir(img_dir):
+            img_id = "sha256:" + hexpart
+        else:
+            die(f"no such image: {src}")
+    for new in refs[1:]:
+        with open(os.path.join(store.refs, new.replace("/", "_")), "w") as f:
+            f.write(img_id)
+    return 0
+
+
+def cmd_restart(rt: ContainerRuntime, store: Store, args):
+    import time
+    rest = args.rest
+    names = []
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("-t", "--time"):
+            i += 1
+        elif a.startswith("--time="):
+            pass
+        elif a.startswith("-") and a != "--":
+            die_usage("restart", f"Unknown option: {a}")
+        else:
+            names.append(a)
+        i += 1
+    for name in names:
+        rt.stop(name)
+        deadline = time.time() + 15
+        while rt.status(name) == "running" and time.time() < deadline:
+            time.sleep(0.2)
+        rt.start(name)
+        print(name)
+    return 0
+
+
+def cmd_port(rt: ContainerRuntime, store: Store, args):
+    rest = args.rest
+    pos = [a for a in rest if not (a.startswith("-") and a != "--")]
+    if not pos:
+        die_usage("port", "port <container> [port[/proto]]")
+    name = pos[0]
+    meta = rt.get(name)
+    if not meta:
+        die(f"no such container: {name}")
+    want = pos[1] if len(pos) > 1 else None
+    for p in meta.get("ports", []):
+        parts = p.split(":")
+        host, ctr = parts[-2], parts[-1]
+        proto = "tcp"
+        if "/" in ctr:
+            ctr, proto = ctr.split("/", 1)
+        if want and want not in (ctr, f"{ctr}/{proto}"):
+            continue
+        print(f"{ctr}/{proto} -> 0.0.0.0:{host}")
+    return 0
+
+
+def cmd_rename(rt: ContainerRuntime, store: Store, args):
+    pos = [a for a in args.rest if not (a.startswith("-") and a != "--")]
+    if len(pos) != 2:
+        die_usage("rename", "rename <container> <new-name>")
+    rt.rename(pos[0], pos[1])
+    return 0
+
+
+CONTAINER_SUBCOMMANDS = ["exec", "inspect", "kill", "logs", "ls", "prune",
+                         "ps", "restart", "rm", "run", "start", "stop"]
+_CONTAINER_DELEGATE = {"ls": "ps", "ps": "ps"}
+
+
+def cmd_container(rt: ContainerRuntime, store: Store, args):
+    """podman container 组:委托同名顶层命令;prune 清理非运行容器。"""
+    sub = group_sub(args)
+    rest = (args.rest or [])[1:]
+    if sub == "prune":
+        for name in [n for n, m in rt.list().items()
+                     if rt.status(n) != "running"]:
+            rt.delete(name)
+            print(name)
+        return 0
+    target = _CONTAINER_DELEGATE.get(sub, sub)
+    if target not in COMMANDS:
+        die_usage("container", f"unsupported subcommand: {sub}")
+    return COMMANDS[target](rt, store,
+                            argparse.Namespace(command=target, rest=rest))
+
+
+def _resolve_container_path(rt: ContainerRuntime, store: Store, name: str,
+                            cpath: str, create: bool = False):
+    """cp 专用:容器路径 -> 宿主路径。
+
+    优先级:bind mount 目标前缀(直接落到宿主源目录)> upper 可写层
+    (运行中容器的实时改动)> 镜像 rootfs(未改动的底层文件)。
+    create=True 时为 cp-IN 目标:优先 mount,否则 upper 内创建。
+    """
+    meta = rt.get(name)
+    if not meta:
+        die(f"no such container: {name}")
+    rel = os.path.normpath(cpath.lstrip("/"))
+    if rel in (".", "/"):
+        rel = ""
+    for m in meta.get("mounts", []):
+        dest = m["destination"].strip("/")
+        if rel == dest or (dest and rel.startswith(dest + "/")):
+            sub = rel[len(dest):].lstrip("/")
+            return os.path.join(m["source"], sub) if sub else m["source"]
+    upper = os.path.join(rt.bundles, name, "upper")
+    image_rootfs = store.image_dir(meta["image"]) + "/rootfs"
+    if create:
+        return os.path.join(upper, rel) if rel else upper
+    for base in (upper, image_rootfs):
+        host = os.path.join(base, rel) if rel else base
+        if os.path.exists(host):
+            return host
+    return os.path.join(upper, rel) if rel else upper
+
+
+def _copy_tree(src: str, dst: str):
+    """podman cp 语义:dst 已存在且为目录 → 拷入 dst/ basename。"""
+    import shutil as _shutil
+    target = dst
+    if os.path.isdir(dst):
+        target = os.path.join(dst, os.path.basename(src.rstrip("/")))
+    if os.path.isdir(src):
+        _shutil.copytree(src, target, symlinks=True, dirs_exist_ok=True)
+    else:
+        os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+        _shutil.copy2(src, target)
+
+
+def cmd_cp(rt: ContainerRuntime, store: Store, args):
+    rest = [a for a in args.rest if not (a.startswith("-") and a != "--")]
+    if len(rest) != 2:
+        die_usage("cp", "cp [container:]src [container:]dest")
+    src, dest = rest
+
+    def split(spec):
+        name, sep, p = spec.partition(":")
+        return (name, p) if sep else (None, spec)
+
+    src_ctr, src_path = split(src)
+    dst_ctr, dst_path = split(dest)
+    if bool(src_ctr) == bool(dst_ctr):
+        die_usage("cp", "exactly one of src/dest must be a container path "
+                        "(format container:path)")
+    if src_ctr:
+        host_src = _resolve_container_path(rt, store, src_ctr, src_path)
+        if not os.path.exists(host_src):
+            die(f"no such file or directory: {src_path} (in {src_ctr})")
+        _copy_tree(host_src, dst_path)
+    else:
+        if not os.path.exists(src_path):
+            die(f"no such file or directory: {src_path}")
+        _copy_tree(src_path, _resolve_container_path(rt, store, dst_ctr,
+                                                     dst_path, create=True))
+    return 0
+
+
+def cmd_top(rt: ContainerRuntime, store: Store, args):
+    rest = args.rest
+    pos = [a for a in rest if not (a.startswith("-") and a != "--")]
+    if not pos:
+        die_usage("top", "top <container> [ps-flags...]")
+    name = pos[0]
+    ps_args = pos[1:] or ["ps", "-ef"]
+    return cmd_exec(rt, store, argparse.Namespace(command="exec",
+                                                  rest=[name] + ps_args))
+
+
+def cmd_system(rt: ContainerRuntime, store: Store, args):
+    sub = group_sub(args)
+    rest = (args.rest or [])[1:]
+    if sub == "df":
+        def _du(path):
+            if not os.path.isdir(path):
+                return "0B"
+            out = subprocess.run(["du", "-sh", path], capture_output=True,
+                                 text=True).stdout.split()
+            return out[0] if out else "0B"
+
+        ctrs = rt.list()
+        img_ids = {meta.get("image") for meta in ctrs.values()}
+        print(f"{'TYPE':<12}{'TOTAL':<8}{'ACTIVE':<8}{'SIZE'}")
+        print(f"{'Images':<12}{len(os.listdir(store.images)) if os.path.isdir(store.images) else 0:<8}"
+              f"{len({i for i in img_ids if i}):<8}{_du(store.images)}")
+        print(f"{'Containers':<12}{len(ctrs):<8}"
+              f"{sum(1 for n in ctrs if rt.status(n) == 'running'):<8}{_du(rt.bundles)}")
+        print(f"{'Volumes':<12}{len(store.volume_ls()):<8}"
+              f"{len(store.volume_ls()):<8}{_du(os.path.join(store.root, 'volumes'))}")
+        return 0
+    if sub == "prune":
+        force = "--force" in rest or "-f" in rest
+        do_volumes = "--volumes" in rest
+        if not force:
+            if sys.stdin.isatty():
+                answer = input("This removes stopped containers and unused "
+                               "images. Continue? [y/N] ")
+                if answer.strip().lower() not in ("y", "yes"):
+                    return 0
+            else:
+                die("system prune requires --force in non-interactive mode")
+        for name in [n for n, m in rt.list().items()
+                     if rt.status(n) != "running"]:
+            rt.delete(name)
+            print(f"Deleted container: {name}")
+        used = {meta.get("image") for meta in rt.list().values()}
+        # 防御:bundle meta 是第二事实源(containers.json 可能被外部清空)
+        if os.path.isdir(rt.bundles):
+            for fname in os.listdir(rt.bundles):
+                mpath = os.path.join(rt.bundles, fname, "meta.json")
+                if os.path.isfile(mpath):
+                    try:
+                        with open(mpath) as f:
+                            used.add(json.load(f).get("image"))
+                    except (OSError, ValueError):
+                        pass
+        used.discard(None)
+        if os.path.isdir(store.refs):
+            for fn in sorted(os.listdir(store.refs)):
+                path = os.path.join(store.refs, fn)
+                if not os.path.isfile(path):
+                    continue
+                with open(path) as f:
+                    img_id = f.read().strip()
+                if img_id in used:
+                    continue
+                os.unlink(path)
+                img_dir = os.path.join(store.images, img_id.replace(":", "_"))
+                if os.path.isdir(img_dir):
+                    import shutil as _shutil
+                    _shutil.rmtree(img_dir)
+                print(f"Deleted image: {fn}")
+        if do_volumes:
+            mounted = {m.get("volume") for meta in rt.list().values()
+                       for m in meta.get("mounts", []) if m.get("volume")}
+            for vname in store.volume_ls():
+                if vname not in mounted:
+                    store.volume_rm(vname)
+                    print(f"Deleted volume: {vname}")
+        return 0
     return 0
 
 
@@ -1124,6 +1425,459 @@ def cmd_logs(rt: ContainerRuntime, store: Store, args):
 
 
 # Command table: unified signature (rt, store, args) -> int
+# ---------- Image save/load/export/import/commit + registry auth ----------
+
+
+def _tar_rootfs(rootfs: str):
+    """Tar a directory tree into a temp layer.tar.
+
+    Returns (path, sha256_hex); the digest doubles as the OCI diff_id so
+    docker-archive output stays verifiable on `podman load`."""
+    import hashlib
+    import tarfile
+    import tempfile
+    fd, tmp = tempfile.mkstemp(prefix="podwisp-layer-", suffix=".tar")
+    os.close(fd)
+    with tarfile.open(tmp, "w") as tf:
+        for entry in sorted(os.listdir(rootfs)):
+            tf.add(os.path.join(rootfs, entry), arcname=entry)
+    h = hashlib.sha256()
+    with open(tmp, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return tmp, h.hexdigest()
+
+
+def _overlay_tar(rt: ContainerRuntime, store: Store, meta: dict,
+                 bundle: str, out_tar: str):
+    """Mount the container's overlay inside nsd and tar the merged rootfs to
+    out_tar. The tar must run inside nsd's mount namespace — mounts created
+    there are invisible to host-side processes. A done-marker file signals
+    completion (the fifo runner is fire-and-forget)."""
+    from lib import net
+    script = os.path.join(bundle, "export-rootfs.sh")
+    ovl = (f"lowerdir={store.image_dir(meta['image'])}/rootfs,"
+           f"upperdir={bundle}/upper,workdir={bundle}/work,userxattr")
+    merged = os.path.join(bundle, "rootfs")
+    with open(script, "w") as f:
+        f.write(f"mkdir -p {merged} {bundle}/upper {bundle}/work\n"
+                f"mount -t overlay overlay -o {ovl} {merged}\n"
+                f"tar -cf {out_tar} -C {merged} .\n"
+                f"touch {out_tar}.done\n")
+    try:
+        os.unlink(out_tar + ".done")
+    except OSError:
+        pass
+    net.run_in_nsd(rt.run_root, script, script + ".log")
+    import time as _t
+    deadline = _t.time() + 60
+    while _t.time() < deadline:
+        if os.path.exists(out_tar + ".done"):
+            return out_tar
+        _t.sleep(0.2)
+    die(f"export: overlay tar timed out (see {script}.log)")
+
+
+def cmd_export(rt: ContainerRuntime, store: Store, args):
+    """podman export: write a container's rootfs as a tarball."""
+    out, ctr = None, None
+    rest = args.rest or []
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("-o", "--output"):
+            i += 1
+            out = rest[i]
+        elif a.startswith("--output="):
+            out = a.split("=", 1)[1]
+        elif not a.startswith("-") and ctr is None:
+            ctr = a
+        i += 1
+    if not out or not ctr:
+        die_usage("export", "export -o <file> <container>")
+    meta = rt.get(ctr)
+    if not meta:
+        die(f"no such container: {ctr}")
+    _overlay_tar(rt, store, meta, os.path.join(rt.bundles, ctr), out)
+    return 0
+
+
+def _docker_config(inner: dict, diff_ids: list) -> dict:
+    """Build an OCI image config with a flattened single-layer rootfs."""
+    cfg = dict(inner)
+    cfg["rootfs"] = {"type": "layers", "diff_ids": diff_ids}
+    cfg["history"] = [{"created": cfg.get("created")
+                       or "1970-01-01T00:00:00Z",
+                       "created_by": "podwisp save/commit"}]
+    return cfg
+
+
+def _new_image(store: Store, rootfs_src: str, cfg: dict) -> str:
+    """Create an internal image from a rootfs tree + OCI config.
+
+    Mirrors lib/build.py's _commit layout (wrapped config.json, marker
+    manifest); the image id is the sha256 of the config JSON, matching what
+    podman/docker derive on load."""
+    import hashlib
+    import shutil
+    body = json.dumps(cfg, sort_keys=True).encode()
+    img_id = "sha256:" + hashlib.sha256(body).hexdigest()
+    img_dir = store.image_dir(img_id)
+    if os.path.isdir(os.path.join(img_dir, "rootfs")):
+        return img_id
+    tmp = img_dir + ".tmp"
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp, exist_ok=True)
+    shutil.copytree(rootfs_src, os.path.join(tmp, "rootfs"),
+                    symlinks=True, dirs_exist_ok=True)
+    with open(os.path.join(tmp, "config.json"), "w") as f:
+        json.dump({"config": cfg}, f)
+    with open(os.path.join(tmp, "manifest.json"), "w") as f:
+        json.dump({"podwispBuilt": True}, f)
+    os.replace(tmp, img_dir)
+    return img_id
+
+
+def cmd_save(rt: ContainerRuntime, store: Store, args):
+    """podman save: write images to a docker-archive tarball."""
+    import hashlib
+    import io
+    import re
+    import tarfile
+    out, images = None, []
+    rest = args.rest or []
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("-o", "--output"):
+            i += 1
+            out = rest[i]
+        elif a.startswith("--output="):
+            out = a.split("=", 1)[1]
+        elif a in ("-f", "--format"):
+            i += 1  # docker-archive is the only supported format
+        elif not a.startswith("-"):
+            images.append(a)
+        i += 1
+    if not out or not images:
+        die_usage("save", "save -o <file> <image>...")
+    entries = []
+    with tarfile.open(out, "w") as tf:
+        def add_bytes(name: str, data: bytes):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+
+        for img in images:
+            img_id = store.resolve(img)
+            inner = store.image_config(img_id).get("config") or {}
+            rootfs = os.path.join(store.image_dir(img_id), "rootfs")
+            layer_path, layer_hex = _tar_rootfs(rootfs)
+            cfg = _docker_config(inner, ["sha256:" + layer_hex])
+            cfg_bytes = json.dumps(cfg, sort_keys=True).encode()
+            conf_hex = hashlib.sha256(cfg_bytes).hexdigest()
+            add_bytes(f"{conf_hex}.json", cfg_bytes)
+            tf.add(layer_path, arcname=f"{conf_hex}/layer.tar")
+            os.unlink(layer_path)
+            tag = None if re.fullmatch(r"(sha256:)?[0-9a-f]{64}", img) else img
+            entries.append({"Config": f"{conf_hex}.json",
+                            "RepoTags": [tag] if tag else [],
+                            "Layers": [f"{conf_hex}/layer.tar"]})
+        add_bytes("manifest.json", json.dumps(entries).encode())
+    return 0
+
+
+def cmd_load(rt: ContainerRuntime, store: Store, args):
+    """podman load: import images from a docker-archive tarball."""
+    import shutil
+    import tarfile
+    import tempfile
+    path = None
+    rest = args.rest or []
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("-i", "--input"):
+            i += 1
+            path = rest[i]
+        elif a.startswith("--input="):
+            path = a.split("=", 1)[1]
+        elif not a.startswith("-"):
+            path = a
+        i += 1
+    if not path:
+        die_usage("load", "load -i <file>")
+    loaded = []
+    with tarfile.open(path) as tf:
+        try:
+            manifest = json.load(tf.extractfile("manifest.json"))
+        except KeyError:
+            die("load: not a docker-archive (manifest.json missing)")
+        for entry in manifest:
+            cfg_inner = json.load(tf.extractfile(entry["Config"]))
+            rootfs = tempfile.mkdtemp(prefix="podwisp-load-")
+            for layer in entry.get("Layers") or []:
+                lf = tf.extractfile(layer)
+                if lf is None:
+                    die(f"load: layer {layer} missing in archive")
+                store._apply_tar(lf.read(), rootfs)
+            img_id = _new_image(store, rootfs, cfg_inner)
+            shutil.rmtree(rootfs, ignore_errors=True)
+            tags = entry.get("RepoTags") or []
+            for tag in tags:
+                with open(os.path.join(store.refs,
+                                       tag.replace("/", "_")), "w") as f:
+                    f.write(img_id)
+            loaded.extend(tags or [img_id])
+    print("Loaded image(s): " + ", ".join(loaded))
+    return 0
+
+
+def cmd_export(rt: ContainerRuntime, store: Store, args):
+    """podman export: write a container's rootfs as a tarball."""
+    import tarfile
+    out, ctr = None, None
+    rest = args.rest or []
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("-o", "--output"):
+            i += 1
+            out = rest[i]
+        elif a.startswith("--output="):
+            out = a.split("=", 1)[1]
+        elif not a.startswith("-") and ctr is None:
+            ctr = a
+        i += 1
+    if not out or not ctr:
+        die_usage("export", "export -o <file> <container>")
+    meta = rt.get(ctr)
+    if not meta:
+        die(f"no such container: {ctr}")
+    _overlay_tar(rt, store, meta, os.path.join(rt.bundles, ctr), out)
+    return 0
+
+
+def cmd_import(rt: ContainerRuntime, store: Store, args):
+    """podman import: turn a rootfs tarball into an image."""
+    import hashlib
+    import shutil
+    import tempfile
+    src, ref = None, None
+    rest = args.rest or []
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("-m", "--message"):
+            i += 1  # message is accepted and ignored
+        elif not a.startswith("-"):
+            if src is None:
+                src = a
+            elif ref is None:
+                ref = a
+        i += 1
+    if not src:
+        die_usage("import", "import <tarball> [<ref>]")
+    with open(src, "rb") as f:
+        raw = f.read()
+    layer_hex = hashlib.sha256(raw).hexdigest()
+    # Flat OCI config: Env lives at the top level (the store wraps it in
+    # {"config": ...} at write time)
+    cfg = {"architecture": "amd64", "os": "linux",
+           "Env": ["PATH=/usr/local/sbin:/usr/local/bin:"
+                   "/usr/sbin:/usr/bin:/sbin:/bin"],
+           "rootfs": {"type": "layers", "diff_ids": ["sha256:" + layer_hex]},
+           "history": [{"created": "1970-01-01T00:00:00Z",
+                        "created_by": "podwisp import"}]}
+    rootfs = tempfile.mkdtemp(prefix="podwisp-import-")
+    store._apply_tar(raw, rootfs)
+    img_id = _new_image(store, rootfs, cfg)
+    shutil.rmtree(rootfs, ignore_errors=True)
+    if ref:
+        with open(os.path.join(store.refs, ref.replace("/", "_")), "w") as f:
+            f.write(img_id)
+    print(img_id)
+    return 0
+
+
+def cmd_commit(rt: ContainerRuntime, store: Store, args):
+    """podman commit: snapshot a container's current state as an image."""
+    import hashlib
+    import shutil
+    import tempfile
+    ctr, ref = None, None
+    rest = args.rest or []
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("-m", "--message"):
+            i += 1  # message is accepted and ignored
+        elif not a.startswith("-"):
+            if ctr is None:
+                ctr = a
+            elif ref is None:
+                ref = a
+        i += 1
+    if not ctr:
+        die_usage("commit", "commit <container> [<ref>]")
+    meta = rt.get(ctr)
+    if not meta:
+        die(f"no such container: {ctr}")
+    # Tar the merged rootfs inside nsd (host-side processes cannot see the
+    # mount), then apply it into a temp rootfs for the new image.
+    bundle = os.path.join(rt.bundles, ctr)
+    tmp_tar = os.path.join(bundle, "commit-layer.tar")
+    _overlay_tar(rt, store, meta, bundle, tmp_tar)
+    with open(tmp_tar, "rb") as f:
+        raw = f.read()
+    os.unlink(tmp_tar)
+    os.unlink(tmp_tar + ".done")
+    layer_hex = hashlib.sha256(raw).hexdigest()
+    inner = {}
+    if meta.get("image"):
+        try:
+            inner = store.image_config(meta["image"]).get("config") or {}
+        except OSError:
+            inner = {}
+    cfg = _docker_config(inner, ["sha256:" + layer_hex])
+    import shutil
+    import tempfile
+    rootfs = tempfile.mkdtemp(prefix="podwisp-commit-")
+    store._apply_tar(raw, rootfs)
+    img_id = _new_image(store, rootfs, cfg)
+    shutil.rmtree(rootfs, ignore_errors=True)
+    if ref:
+        with open(os.path.join(store.refs, ref.replace("/", "_")), "w") as f:
+            f.write(img_id)
+        print(f"Successfully tagged {ref}")
+    print(img_id)
+    return 0
+
+
+def cmd_search(rt: ContainerRuntime, store: Store, args):
+    """podman search: query the docker.io registry search API."""
+    from lib.store import _http
+    from urllib.parse import urlencode
+    term = next((a for a in (args.rest or []) if not a.startswith("-")), None)
+    if not term:
+        die_usage("search", "search <term>")
+    limit = 25
+    rest = args.rest or []
+    if "--limit" in rest:
+        try:
+            limit = int(rest[rest.index("--limit") + 1])
+        except (IndexError, ValueError):
+            pass
+    url = "https://index.docker.io/v1/search?" + urlencode(
+        {"q": term, "n": limit})
+    try:
+        with _http(url) as r:
+            data = json.load(r)
+    except OSError as e:
+        die(f"search: registry unreachable ({e})")
+    print(f"{'NAME':<40}{'DESCRIPTION':<48}{'STARS':>7} OFFICIAL")
+    for it in data.get("results", []):
+        desc = (it.get("description") or "").replace("\n", " ")[:46]
+        print(f"{it.get('name', ''):<40}{desc:<48}"
+              f"{it.get('star_count', 0):>7} "
+              f"{'[OK]' if it.get('is_official') else ''}")
+    return 0
+
+
+def _authfile_path(store: Store, override: str = None) -> str:
+    """Resolve the authfile: --authfile > PODWISP_AUTHFILE > <store>/auth.json."""
+    return (override or os.environ.get("PODWISP_AUTHFILE")
+            or os.path.join(store.root, "auth.json"))
+
+
+def _read_authfile(path: str) -> dict:
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_authfile(path: str, data: dict):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(data, f)
+    os.chmod(path, 0o600)
+
+
+def cmd_login(rt: ContainerRuntime, store: Store, args):
+    """podman login: store registry credentials in the podwisp authfile."""
+    import base64
+    import getpass
+    rest = args.rest or []
+    i = 0
+    user = pwd = registry = authfile = None
+    stdin = False
+    while i < len(rest):
+        a = rest[i]
+        if a in ("-u", "--username"):
+            i += 1
+            user = rest[i]
+        elif a.startswith("--username="):
+            user = a.split("=", 1)[1]
+        elif a in ("-p", "--password"):
+            i += 1
+            pwd = rest[i]
+        elif a.startswith("--password="):
+            pwd = a.split("=", 1)[1]
+        elif a == "--password-stdin":
+            stdin = True
+        elif a in ("-a", "--authfile"):
+            i += 1
+            authfile = rest[i]
+        elif not a.startswith("-") and registry is None:
+            registry = a
+        i += 1
+    registry = registry or "docker.io"
+    if stdin:
+        pwd = sys.stdin.readline().rstrip("\n")
+    if not user:
+        user = (input("Username: ") if sys.stdin.isatty()
+                else os.environ.get("PODWISP_USER", ""))
+    if pwd is None:
+        pwd = (getpass.getpass("Password: ") if sys.stdin.isatty()
+               else os.environ.get("PODWISP_PASS", ""))
+    if not user or pwd is None:
+        die("login: username and password required")
+    path = _authfile_path(store, authfile)
+    data = _read_authfile(path)
+    data.setdefault("auths", {})[registry] = {
+        "auth": base64.b64encode(f"{user}:{pwd}".encode()).decode()}
+    _write_authfile(path, data)
+    print("Login Succeeded!")
+    return 0
+
+
+def cmd_logout(rt: ContainerRuntime, store: Store, args):
+    """podman logout: remove registry credentials from the authfile."""
+    rest = args.rest or []
+    i = 0
+    registry = authfile = None
+    while i < len(rest):
+        a = rest[i]
+        if a in ("-a", "--authfile"):
+            i += 1
+            authfile = rest[i]
+        elif not a.startswith("-") and registry is None:
+            registry = a
+        i += 1
+    registry = registry or "docker.io"
+    path = _authfile_path(store, authfile)
+    data = _read_authfile(path)
+    if registry in (data.get("auths") or {}):
+        del data["auths"][registry]
+        _write_authfile(path, data)
+        print(f"Removed login credentials for {registry}")
+    else:
+        print(f"Not logged in to {registry}")
+    return 0
+
+
 COMMANDS = {
     "pull": cmd_pull,
     "run": cmd_run,
@@ -1140,6 +1894,14 @@ COMMANDS = {
     "images": cmd_images,
     "rmi": cmd_rmi,
     "image": cmd_image,
+    "tag": cmd_tag,
+    "restart": cmd_restart,
+    "port": cmd_port,
+    "container": cmd_container,
+    "rename": cmd_rename,
+    "cp": cmd_cp,
+    "top": cmd_top,
+    "system": cmd_system,
     "version": cmd_version,
     "build": cmd_build,
     "serve": cmd_serve,
@@ -1147,6 +1909,14 @@ COMMANDS = {
     "network": cmd_network,
     "volume": cmd_volume,
     "secret": cmd_passthrough,
+    "save": cmd_save,
+    "load": cmd_load,
+    "export": cmd_export,
+    "import": cmd_import,
+    "commit": cmd_commit,
+    "search": cmd_search,
+    "login": cmd_login,
+    "logout": cmd_logout,
 }
 
 # Subcommand help: one-line description + usage template
@@ -1166,6 +1936,13 @@ COMMAND_HELP = {
     "images": "List local images",
     "rmi": "Remove images (untag refs, delete when unused)",
     "image": "Manage images (ls/rm)",
+    "tag": "Add additional names to an image",
+    "restart": "Restart containers",
+    "port": "List port mappings of a container",
+    "container": "Manage containers (ls/run/exec/rm/prune/...)",
+    "cp": "Copy files between containers and the host",
+    "top": "Display the running processes of a container",
+    "system": "Manage podwisp (df/prune)",
     "build": "Build an image from a Dockerfile (Python backend, cached)",
     "serve": "Start the unix socket server (Docker Engine API subset)",
     "version": "Show the version",
@@ -1173,12 +1950,23 @@ COMMAND_HELP = {
     "network": "Manage user-defined networks (create/ls/rm)",
     "volume": "Manage named volumes (create/ls/rm/inspect)",
     "secret": "Secret compat placeholder (accepted and ignored)",
+    "save": "Save images to a docker-archive tarball",
+    "load": "Load images from a docker-archive tarball",
+    "export": "Export a container's rootfs as a tarball",
+    "import": "Import a rootfs tarball as an image",
+    "commit": "Create an image from a container's current state",
+    "search": "Search the docker.io registry for images",
+    "login": "Log in to a registry (credentials stored in the authfile)",
+    "logout": "Remove registry credentials from the authfile",
 }
 
 # Usage templates for each command (the "rest" arguments)
 GROUP_SUBCOMMANDS = {
     "image": ["ls", "rm"],
-    "network": ["create", "exists", "inspect", "ls", "rm"],
+    "container": CONTAINER_SUBCOMMANDS,
+    "system": ["df", "prune"],
+    "network": ["create", "connect", "disconnect", "exists", "inspect",
+                "ls", "rm"],
     "volume": ["create", "exists", "inspect", "ls", "rm"],
     "pod": ["create", "exists", "inspect", "kill", "ps", "rm", "start", "stop"],
     "secret": ["create", "inspect", "ls", "rm"],
@@ -1198,6 +1986,15 @@ COMMAND_USAGE = {
             "[--since TS] [--until TS] [-l|--latest] <container>",
     "rmi": "rmi [-f|--force] [-a|--all] <image>...",
     "image": "image [ls|rm] [--force] [--all] [image...]",
+    "tag": "tag <image> <new-ref>...",
+    "restart": "restart [-t|--time SECONDS] <container>...",
+    "port": "port <container> [port[/proto]]",
+    "rename": "rename <container> <new-name>",
+    "container": "container [ls|ps|run|create|start|stop|rm|exec|inspect|logs|"
+                 "kill|restart|prune] ...",
+    "cp": "cp [-a] [container:]src [container:]dest",
+    "top": "top <container> [ps-flags...]",
+    "system": "system [df|prune] [--force] [--volumes]",
     "ps": "ps [-a|--all] [-q|--quiet] [--filter label=K=V] "
           "[--format json|{{.Names}}]",
     "inspect": "inspect [--format={{.State.Status}}] <name>...",
@@ -1210,6 +2007,14 @@ COMMAND_USAGE = {
     "network": "network [create|exists|inspect|ls|rm] [name] [--subnet CIDR]",
     "volume": "volume [create|exists|inspect|ls|rm] [name]",
     "secret": "secret [create|inspect|ls|rm] (ignored)",
+    "save": "save -o <file> <image>...",
+    "load": "load -i <file>",
+    "export": "export -o <file> <container>",
+    "import": "import <tarball> [<ref>]",
+    "commit": "commit <container> [<ref>]",
+    "search": "search <term>",
+    "login": "login [-u user] [-p pass | --password-stdin] [-a authfile] [<registry>]",
+    "logout": "logout [-a authfile] [<registry>]",
 }
 # serve is a long-running command, handled directly in main (not via the table)
 

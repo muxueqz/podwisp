@@ -25,7 +25,11 @@ from lib.runtime import RuntimeError_, copy_host_resolv
 
 
 def parse_dockerfile(path: str) -> list:
-    """解析 Dockerfile -> [(instr, args_str), ...]，处理行续接与注释。"""
+    """Dockerfile -> [(instr, args_str, heredocs), ...].
+
+    Handles line continuations and comments. BuildKit heredocs (<<DELIM /
+    <<-DELIM) consume the following lines up to the delimiter line; heredocs
+    is a list of (delim, body) tuples."""
     raw = []
     with open(path) as f:
         buf = ""
@@ -42,22 +46,48 @@ def parse_dockerfile(path: str) -> list:
     if buf.strip():
         raw.append(buf)
     out = []
-    for line in raw:
-        s = line.strip()
+    i = 0
+    while i < len(raw):
+        s = raw[i].strip()
+        i += 1
         if not s:
             continue
         instr, _, rest = s.partition(" ")
-        out.append((instr.upper(), rest.strip()))
+        rest = rest.strip()
+        heredocs = []
+        for m in re.finditer(r"<<-?\s*([A-Za-z_][A-Za-z0-9_]*)", rest):
+            delim = m.group(1)
+            body_lines = []
+            while i < len(raw):
+                body = raw[i]
+                i += 1
+                if body.strip() == delim:
+                    break
+                body_lines.append(body)
+            heredocs.append((delim, "\n".join(body_lines)
+                             + ("\n" if body_lines else "")))
+        out.append((instr.upper(), rest, heredocs))
     return out
 
 
-VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+VAR_RE = re.compile(
+    r"\$\{([A-Za-z_][A-Za-z0-9_]*)(:?-)([^}]*)\}"
+    r"|\$\{([A-Za-z_][A-Za-z0-9_]*)\}"
+    r"|\$([A-Za-z_][A-Za-z0-9_]*)")
 
 
 def expand_vars(text: str, variables: dict) -> str:
-    """${NAME}/$NAME 变量展开；未定义变量展开为空串。"""
+    """${NAME}/$NAME expansion; undefined plain variables expand to "".
+    Shell-style default operators are supported: ${NAME:-def} uses def when
+    the variable is unset or empty, ${NAME-def} only when unset."""
     def repl(m):
-        name = m.group(1) or m.group(2)
+        if m.group(1):  # ${NAME:-def} / ${NAME-def}
+            name, op, default = m.group(1), m.group(2), m.group(3)
+            val = variables.get(name)
+            if op == ":-":
+                return str(val) if val else default
+            return str(val) if val is not None else default
+        name = m.group(4) or m.group(5)
         return str(variables.get(name, ""))
     return VAR_RE.sub(repl, text)
 
@@ -149,14 +179,15 @@ class PythonBuilder:
     def build(self, context_dir: str, dockerfile: str, tag: str = None,
               target: str = None, build_args: dict = None) -> str:
         instructions = parse_dockerfile(dockerfile)
-        # 全局 ARG（首个 FROM 之前）：只用于 FROM 展开；CLI --build-arg 优先
+        # Global ARGs (before the first FROM): only used for FROM expansion;
+        # CLI --build-arg takes precedence
         self.cli_args = dict(build_args or {})
-        first_from = next((i for i, (ins, _) in enumerate(instructions)
+        first_from = next((i for i, (ins, _, _) in enumerate(instructions)
                            if ins == "FROM"), None)
         if first_from is None:
             raise BuildError("no FROM instruction")
         global_defaults = {}
-        for ins, argstr in instructions[:first_from]:
+        for ins, argstr, _ in instructions[:first_from]:
             if ins == "ARG":
                 name, default = parse_arg(argstr)
                 if default is not None:
@@ -169,7 +200,7 @@ class PythonBuilder:
             # only the instructions of the requested stage: from the FROM
             # defining it up to (excluding) the next FROM
             start = end = None
-            for idx, (instr, argstr) in enumerate(instructions):
+            for idx, (instr, argstr, _) in enumerate(instructions):
                 if instr != "FROM":
                     continue
                 alias = None
@@ -191,23 +222,31 @@ class PythonBuilder:
               "args": dict(self.base_args)}
         self.stages = {}     # 每次构建重置
 
-        for instr, argstr in instructions:
+        for instr, argstr, heredocs in instructions:
             handler = self.INSTR_HANDLERS.get(instr)
             if handler is None:
-                print(f"  -> 跳过未知指令 {instr}", file=sys.stderr)
+                print(f"  -> skip unknown instruction {instr}",
+                      file=sys.stderr)
                 continue
-            # 缓存键在分发前计算（RUN/COPY handler 依赖 st["cached"]）
+            # The cache key is computed before dispatch (the RUN/COPY handlers
+            # rely on st["cached"]); heredoc bodies participate in the key
             if instr != "ARG" and st["id"] is not None:
                 key_text = f"{instr} {argstr}"
+                if heredocs:
+                    key_text += "\x00" + json.dumps(heredocs)
                 if instr in ("RUN", "ENV"):
-                    # RUN/ENV 消费 ARG 值：值变化必须使缓存失效
+                    # RUN/ENV consume ARG values: value changes must
+                    # invalidate the cache
                     key_text += "\x00" + json.dumps(
                         st.get("args") or {}, sort_keys=True)
                 st["key"] = self._cache_key(st["id"], key_text)
                 st["cached_dir"] = self._image_dir(st["key"])
                 st["cached"] = os.path.isdir(
                     os.path.join(st["cached_dir"], "rootfs"))
-            handler(self, st, argstr, context_dir)
+            if instr in ("RUN", "COPY", "ADD"):
+                handler(self, st, argstr, context_dir, heredocs)
+            else:
+                handler(self, st, argstr, context_dir)
 
         # 提交最终镜像
         final_id = self._commit(st["id"], st["rootfs"], st["cfg"])
@@ -252,32 +291,50 @@ class PythonBuilder:
         else:
             st["args"].setdefault(name, self.base_args.get(name, ""))
 
-    def _step_run(self, st: dict, argstr: str, context_dir: str):
+    def _step_run(self, st: dict, argstr: str, context_dir: str,
+                  heredocs=None):
         if st["cached"]:
             print(f"  -> cached: {argstr[:40]}", file=sys.stderr)
             st["id"], st["rootfs"] = st["key"], st["cached_dir"] + "/rootfs"
             return
-        # RUN --mount=... 挂载标志不支持：剥离后执行（仅损失缓存层）
+        # RUN --mount=... mount flags unsupported: stripped before running
+        # (only the cache layer is lost)
         cmd = re.sub(r"^(?:--mount=\S+\s+)+", "", argstr)
         if cmd != argstr:
-            print("  -> RUN --mount 已剥离（不支持缓存挂载，仅损失缓存层）",
+            print("  -> RUN --mount stripped (cache mounts unsupported)",
                   file=sys.stderr)
-        work = st["cached_dir"]  # 直接构建到目标目录（幂等）
+        work = st["cached_dir"]  # build directly into the target (idempotent)
         if os.path.isdir(work):
             shutil.rmtree(work)
         os.makedirs(os.path.join(work, "rootfs"), exist_ok=True)
         shutil.copytree(st["rootfs"], os.path.join(work, "rootfs"),
                         symlinks=True, dirs_exist_ok=True)
-        # ARG 值按 Docker 语义以环境变量暴露给 RUN
+        # ARG values are exposed to RUN as environment variables (Docker
+        # semantics)
         env = list(st["cfg"].get("Env") or []) + \
             [f"{k}={v}" for k, v in (st.get("args") or {}).items()]
-        self._run_in_container(os.path.join(work, "rootfs"),
-                               ["/bin/sh", "-c", cmd],
-                               env)
+        if heredocs:
+            # BuildKit-style RUN heredoc: the body becomes a temp script
+            body = expand_vars(heredocs[0][1], st.get("args") or {})
+            script_path = os.path.join(work, "rootfs", "tmp",
+                                       ".podwisp-heredoc.sh")
+            os.makedirs(os.path.dirname(script_path), exist_ok=True)
+            with open(script_path, "w") as f:
+                f.write(body)
+            os.chmod(script_path, 0o755)
+            self._run_in_container(os.path.join(work, "rootfs"),
+                                   ["/bin/sh", "/tmp/.podwisp-heredoc.sh"],
+                                   env)
+            os.remove(script_path)
+        else:
+            self._run_in_container(os.path.join(work, "rootfs"),
+                                   ["/bin/sh", "-c", cmd],
+                                   env)
         st["id"], st["rootfs"] = st["key"], os.path.join(work, "rootfs")
         print(f"  -> run: {argstr[:40]}", file=sys.stderr)
 
-    def _step_copy(self, st: dict, argstr: str, context_dir: str):
+    def _step_copy(self, st: dict, argstr: str, context_dir: str,
+                   heredocs=None):
         if st["cached"]:
             st["id"], st["rootfs"] = st["key"], st["cached_dir"] + "/rootfs"
             return
@@ -287,12 +344,23 @@ class PythonBuilder:
         os.makedirs(os.path.join(work, "rootfs"), exist_ok=True)
         shutil.copytree(st["rootfs"], os.path.join(work, "rootfs"),
                         symlinks=True, dirs_exist_ok=True)
+        # Heredoc form: strip the <<DELIM marker so it is not parsed as a src
+        if heredocs:
+            argstr = re.sub(r"<<-?\s*[A-Za-z_][A-Za-z0-9_]*", "",
+                            argstr).strip()
         parts = argstr.split()
         srcs, dest = parts[:-1], parts[-1]
         from_stage = None
         if srcs and srcs[0].startswith("--from="):
             from_stage = srcs[0].split("=", 1)[1]
             srcs = srcs[1:]
+        if heredocs:
+            # BuildKit-style COPY heredoc: the body is the file content
+            body = expand_vars(heredocs[0][1], st.get("args") or {})
+            dst_path = os.path.join(work, "rootfs", dest.lstrip("/"))
+            os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+            with open(dst_path, "w") as f:
+                f.write(body)
         for src in srcs:
             if from_stage:
                 base_src = self._image_dir(self.stages[from_stage]) + "/rootfs"

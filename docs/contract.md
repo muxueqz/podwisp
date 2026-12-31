@@ -18,7 +18,7 @@ Source: analysis of containers/podman-compose v1.6.0 (5913 lines).
 |---|---|
 | `--version` | stdout contains a version string |
 | `pull <img>` | exit code 0 on success |
-| `build <args>` | `-t/-f/--target/--build-arg K=V`; ARG defaults with CLI override; `${VAR}`/`$VAR` expansion in FROM; ARG values exposed to RUN env; `RUN --mount` flags are stripped (cache lost) |
+| `build <args>` | `-t/-f/--target/--build-arg K=V`; ARG defaults with CLI override; `${VAR}`/`$VAR`/`${VAR:-def}`/`${VAR-def}` expansion in FROM; ARG values exposed to RUN env; BuildKit-style `RUN <<EOF` / `COPY <<EOF` heredocs (bodies expand build args and participate in the cache key); `RUN --mount` flags are stripped (cache lost) |
 | `create <args>` | create without starting; exit code 0; supports `-d` semantics (--name etc.) |
 | `start <names...>` | start created containers |
 | `stop <names...>` | stop containers |
@@ -36,7 +36,43 @@ Source: analysis of containers/podman-compose v1.6.0 (5913 lines).
 | `network exists <name>` / `network create ...` | same |
 | `volume inspect <name>` / `volume create ...` | inspect failure means "not present" |
 | `images` | image list |
-| `cp` / `push` / `secret` | low frequency; may return a clear error in v1 |
+| `cp` / `push` / `secret` | cp implemented (three-level resolution); push/secret low frequency, clear error in v1 |
+| `save -o <f> <img>...` | docker-archive output (manifest.json + `<confhex>.json` + `<confhex>/layer.tar`); rootfs flattened to one layer, diff_id verifiable by `podman load` |
+| `load -i <f>` | docker-archive import: layers applied in order via `_apply_tar`, image id = config digest, RepoTags written as refs |
+| `export -o <f> <ctr>` | container rootfs tarball (overlay mounted in nsd first — host-side processes cannot see the mount) |
+| `import <tar> [ref]` | rootfs tarball → image (diff_id = tar sha256, minimal config with default PATH) |
+| `commit <ctr> [ref]` | container state → image (merged rootfs copytree, base config Env/Cmd inherited) |
+| `search <term>` | docker.io registry search API (`/v1/search`); clear error when unreachable |
+| `login` / `logout` | authfile management (`<store>/auth.json`, `PODWISP_AUTHFILE` or `--authfile` override); pull adds Basic auth from the authfile on 401 before the Bearer flow |
+
+## Network DNS
+
+- `network create` registers a user network. Containers joining it run in a
+  per-network shared netns with a network-scoped **aardvark-dns** (the real
+  binary from `/usr/lib/podman/`, located via PATH fallbacks) listening on
+  `127.0.0.1:53`; container resolv.conf points at it and config changes
+  hot-reload via SIGHUP (aardvark text format: first line bind ip, then
+  `<id> <v4> <v6-optional> <comma-separated names>`).
+- Containers do NOT declare the network ns in config.json (crun's open of ns
+  files gets EPERM in nested sandboxes): the start script runs
+  `nsenter --net=<server netns>` before crun so the container inherits the
+  netns; `exec` likewise runs inside nsd after nsenter (output via a log file
+  plus a done-marker carrying the exit code).
+- Liveness uses a 2.5s grace re-check (aardvark's child failure exits late and
+  leaves a zombie whose /proc ns file makes container setns fail with EPERM);
+  a pid file counts as alive only if its ns file OPENS. After an nsd restart
+  its user-ns changes → the old server netns becomes un-joinable:
+  create/start/exec probe joinability (`netns_joinable_from_nsd`) and
+  force-restart aardvark, best-effort restarting the network's other
+  containers.
+- When aardvark cannot start (e.g. its child cannot run in a nested sandbox),
+  container creation falls back to **host networking + /etc/hosts injection**
+  (managed block `# podwisp-dns-begin/end`, refreshed on
+  create/start/delete/set_network) so containers stay name-resolvable, with a
+  clear error printed.
+- The netavark bridge path is attempted first when the binary exists; its
+  setup needs setns into the container netns (denied in nested sandboxes) and
+  falls back to the shared-netns path.
 
 ## Pod model
 
