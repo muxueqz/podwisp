@@ -534,11 +534,29 @@ def cmd_images(rt: ContainerRuntime, store: Store, args):
             tag = "@" + digest[:19]
         return repo, tag
 
+    def parse_orig_ref(ref):
+        body, at, digest = ref.partition("@")
+        repo, sep, tag = body.rpartition(":")
+        if not sep or "/" in tag:
+            repo, tag = body, ""
+        if at:
+            tag = "@" + digest[:19]
+        return repo, tag
+
     rows = []
     size_cache = {}  # img_id -> human size: multiple refs share one walk, no du subprocess
-    for fn, full_id in store.list_refs().items():
+    detailed = store.list_refs_detailed() \
+        if hasattr(store, "list_refs_detailed") else None
+    entries = ([{"filename": e["filename"], "image_id": e["image_id"],
+                 "ref": e["ref"], "indexed": e["indexed"]} for e in detailed]
+               if detailed is not None else
+               [{"filename": fn, "image_id": iid, "ref": fn, "indexed": False}
+                for fn, iid in store.list_refs().items()])
+    for entry in entries:
+        fn, full_id = entry["filename"], entry["image_id"]
         img_id = full_id.replace("sha256:", "")
-        repo, tag = parse_ref_display(fn)
+        repo, tag = parse_orig_ref(entry["ref"]) if entry["indexed"] \
+            else parse_ref_display(fn)
         img_dir = store.image_dir("sha256:" + img_id)
         try:
             created = rel_time(os.stat(os.path.join(img_dir, "rootfs")).st_mtime)
@@ -656,11 +674,11 @@ def cmd_rmi(rt: ContainerRuntime, store: Store, args):
         # The id form (rmi <id>) untags all remaining refs together; the tag
         # form deletes the image dir only when no other ref points at the id
         if os.path.isfile(ref_file):
-            os.unlink(ref_file)
+            store.delete_ref_file(os.path.basename(ref_file))
             print(f"Untagged: {ref}")
         for fn, iid in list(ref_targets().items()):
             if iid == img_id:
-                os.unlink(os.path.join(store.refs, fn))
+                store.delete_ref_file(fn)
                 print(f"Untagged: {fn}")
         remove_image(img_id)
     return 0
@@ -1288,16 +1306,17 @@ def cmd_system(rt: ContainerRuntime, store: Store, args):
                         pass
         used.discard(None)
         if os.path.isdir(store.refs):
-            for fn, img_id in store.list_refs().items():
+            for _entry in store.list_refs_detailed():
+                fn, img_id = _entry["filename"], _entry["image_id"]
                 path = os.path.join(store.refs, fn)
                 if img_id in used:
                     continue
-                os.unlink(path)
+                store.delete_ref_file(fn)
                 img_dir = store.image_dir(img_id)
                 if os.path.isdir(img_dir):
                     import shutil as _shutil
                     _shutil.rmtree(img_dir)
-                print(f"Deleted image: {fn}")
+                print(f"Deleted image: {_entry['ref']}")
         if do_volumes:
             mounted = {m.get("volume") for meta in rt.list().values()
                        for m in meta.get("mounts", []) if m.get("volume")}

@@ -301,7 +301,7 @@ class Store:
             os.makedirs(rootfs)
             self._unpack_layers(manifest, ref, headers, rootfs)
 
-        atomic_write_bytes(ref_file, img_id.encode())
+        self.write_ref(ref.original, img_id)
         return img_id
 
     # ---------- Unpack (whiteout handling) ----------
@@ -396,8 +396,55 @@ class Store:
         """Canonical ref-file path (single definition of the '/'->'_' rule)."""
         return os.path.join(self.refs, ref_str.replace("/", "_"))
 
+    def _refs_index_path(self) -> str:
+        return os.path.join(self.refs, "index.json")
+
+    def _refs_index(self) -> dict:
+        try:
+            with open(self._refs_index_path()) as f:
+                idx = json.load(f)
+            return idx if isinstance(idx, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
     def write_ref(self, ref_str: str, img_id: str):
         atomic_write_bytes(self.ref_path(ref_str), img_id.encode())
+        # filename -> original ref (the '/'
+        # ->'_' filename mapping is lossy for names containing '_')
+        idx = self._refs_index()
+        fname = os.path.basename(self.ref_path(ref_str))
+        if idx.get(fname) != ref_str:
+            idx[fname] = ref_str
+            atomic_write_bytes(self._refs_index_path(),
+                               json.dumps(idx, sort_keys=True).encode())
+
+    def delete_ref_file(self, filename: str):
+        try:
+            os.unlink(os.path.join(self.refs, filename))
+        except OSError:
+            pass
+        idx = self._refs_index()
+        if filename in idx:
+            del idx[filename]
+            atomic_write_bytes(self._refs_index_path(),
+                               json.dumps(idx, sort_keys=True).encode())
+
+    @staticmethod
+    def _legacy_ref_display(fn: str) -> str:
+        first = fn.split("_", 1)[0]
+        return fn.replace("_", "/") if ("." in first or ":" in first) else fn
+
+    def list_refs_detailed(self) -> list:
+        """[{ref, filename, image_id, indexed}] — ref is the original
+        reference when indexed, else the legacy heuristic reconstruction."""
+        idx = self._refs_index()
+        out = []
+        for fn, img_id in self.list_refs().items():
+            indexed = fn in idx
+            out.append({"ref": idx.get(fn) or self._legacy_ref_display(fn),
+                        "filename": fn, "image_id": img_id,
+                        "indexed": indexed})
+        return out
 
     def read_ref_file(self, path: str) -> str:
         with open(path) as f:
@@ -408,6 +455,8 @@ class Store:
         out = {}
         if os.path.isdir(self.refs):
             for fn in sorted(os.listdir(self.refs)):
+                if fn == "index.json":
+                    continue
                 path = os.path.join(self.refs, fn)
                 if os.path.isfile(path):
                     out[fn] = self.read_ref_file(path)

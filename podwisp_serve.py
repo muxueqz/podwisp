@@ -204,8 +204,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self._json(500, {"message": str(e)})
 
     def _images_list(self):
-        out = [{"RepoTags": [fn.replace("_", "/")], "Id": img_id}
-               for fn, img_id in self.store.list_refs().items()]
+        out = [{"RepoTags": [e["ref"]], "Id": e["image_id"]}
+               for e in self.store.list_refs_detailed()]
         self._json(200, out)
 
 

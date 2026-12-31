@@ -995,3 +995,31 @@ class TestNetavarkRequest(unittest.TestCase):
         self.assertEqual(req["port_mappings"][0],
                          {"host_port": "8080", "container_port": "80", "protocol": "udp"})
         self.assertEqual(out, {})
+
+
+class TestRefIndex(unittest.TestCase):
+    def test_indexed_ref_roundtrip_underscore_name(self):
+        store = Store(tempfile.mkdtemp(dir=_test_tmp()))
+        store.write_ref("my_team/my_app:v1", "sha256:abc")
+        detailed = store.list_refs_detailed()
+        self.assertEqual(detailed[0]["ref"], "my_team/my_app:v1")
+        self.assertTrue(detailed[0]["indexed"])
+        self.assertEqual(store.list_refs(), {"my_team_my_app:v1": "sha256:abc"})
+
+    def test_legacy_files_without_index(self):
+        store = Store(tempfile.mkdtemp(dir=_test_tmp()))
+        with open(os.path.join(store.refs, "docker.io_library_nginx:latest"), "w") as f:
+            f.write("sha256:def")
+        with open(os.path.join(store.refs, "my_team_app:v1"), "w") as f:
+            f.write("sha256:ghi")
+        refs = {e["filename"]: e["ref"] for e in store.list_refs_detailed()}
+        self.assertEqual(refs["docker.io_library_nginx:latest"],
+                         "docker.io/library/nginx:latest")
+        self.assertEqual(refs["my_team_app:v1"], "my_team_app:v1")
+
+    def test_delete_ref_file_updates_index(self):
+        store = Store(tempfile.mkdtemp(dir=_test_tmp()))
+        store.write_ref("a/b:1", "sha256:x")
+        store.delete_ref_file("a_b:1")
+        self.assertEqual(store.list_refs(), {})
+        self.assertEqual(store._refs_index(), {})
