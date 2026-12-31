@@ -517,3 +517,24 @@ class TestEngineLifecycle(unittest.TestCase):
         from lib.runtime import NoSuchContainerError
         with self.assertRaises(NoSuchContainerError):
             engine.stop_container(rt, "ghost")
+
+
+class TestParseSimpleFlags(unittest.TestCase):
+    def test_value_forms(self):
+        o, p = podwisp._parse_simple_flags("stop", ["-t", "3", "web"], value_opts=("t", "time"))
+        self.assertEqual((o, p), ({"t": "3"}, ["web"]))
+        o, p = podwisp._parse_simple_flags("stop", ["--time=5", "web"], value_opts=("t", "time"))
+        self.assertEqual((o, p), ({"time": "5"}, ["web"]))
+        o, p = podwisp._parse_simple_flags("stop", ["-t5", "web"], value_opts=("t", "time"))
+        self.assertEqual((o, p), ({"t": "5"}, ["web"]))
+
+    def test_bool_and_separator(self):
+        o, p = podwisp._parse_simple_flags("rm", ["-f", "--", "-weird"], bool_opts=("f", "force"))
+        self.assertEqual(o, {"f": True})
+        self.assertEqual(p, ["-weird"])
+
+    def test_missing_value_and_unknown_are_usage_125(self):
+        for argv in (["-t"], ["--bogus", "web"], ["-z", "web"]):
+            with self.assertRaises(SystemExit) as cm:
+                podwisp._parse_simple_flags("stop", argv, value_opts=("t", "time"))
+            self.assertEqual(cm.exception.code, 125, argv)

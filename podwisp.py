@@ -466,22 +466,64 @@ def cmd_inspect(rt: ContainerRuntime, store: Store, args):
     return 0
 
 
-def cmd_rm(rt: ContainerRuntime, store: Store, args):
-    rest = args.rest
-    force = False
-    names = []
+def _parse_simple_flags(cmd, rest, value_opts=(), bool_opts=()):
+    """Shared tolerant flag parsing for simple podman-style commands.
+
+    value_opts/bool_opts: option names without dashes ("t", "time").
+    Supports --opt=v, --opt v, -o v and attached -ov for value opts;
+    "--" ends option parsing. Returns (opts, positionals) where opts maps
+    the used spelling (no dashes) to its value / True. Unknown options and
+    missing values are usage errors (exit 125), never IndexError."""
+    opts, pos = {}, []
     i = 0
     while i < len(rest):
         a = rest[i]
-        if a in ("-f", "--force"):
-            force = True
-        elif a in ("-t", "--time"):
-            i += 1
-        elif a.startswith("-") and a != "--":
-            die_usage("rm", f"Unknown option: {a}")
+        if a == "--":
+            pos.extend(rest[i + 1:])
+            break
+        if a.startswith("--"):
+            name, eq, val = a[2:].partition("=")
+            if name in value_opts:
+                if not eq:
+                    i += 1
+                    if i >= len(rest):
+                        die_usage(cmd, f"{a} requires a value")
+                    val = rest[i]
+                opts[name] = val
+            elif name in bool_opts and not eq:
+                opts[name] = True
+            else:
+                die_usage(cmd, f"Unknown option: {a}")
+        elif a.startswith("-") and a != "-":
+            name = a[1:]
+            if len(name) == 1 and name in value_opts:
+                i += 1
+                if i >= len(rest):
+                    die_usage(cmd, f"{a} requires a value")
+                opts[name] = rest[i]
+            elif len(name) > 1 and name[0] in value_opts:
+                opts[name[0]] = name[1:]
+            elif name in bool_opts:
+                opts[name] = True
+            else:
+                die_usage(cmd, f"Unknown option: {a}")
         else:
-            names.append(a)
+            pos.append(a)
         i += 1
+    return opts, pos
+
+
+def _opt(opts, *names):
+    for n in names:
+        if n in opts:
+            return opts[n]
+    return None
+
+
+def cmd_rm(rt: ContainerRuntime, store: Store, args):
+    opts, names = _parse_simple_flags(
+        "rm", args.rest or [], value_opts=("t", "time"), bool_opts=("f", "force"))
+    force = bool(_opt(opts, "f", "force"))
     return _for_each_name(
         names, lambda n: engine.remove_container(rt, n, force=force))
 
@@ -497,24 +539,11 @@ def _parse_timeout(cmd, value):
 
 
 def cmd_stop(rt: ContainerRuntime, store: Store, args):
-    rest = args.rest
-    names = []
+    opts, names = _parse_simple_flags(
+        "stop", args.rest or [], value_opts=("t", "time"))
     timeout = None
-    i = 0
-    while i < len(rest):
-        a = rest[i]
-        if a in ("-t", "--time"):
-            i += 1
-            if i >= len(rest):
-                die_usage("stop", "stop: --time requires a value")
-            timeout = _parse_timeout("stop", rest[i])
-        elif a.startswith("--time="):
-            timeout = _parse_timeout("stop", a.split("=", 1)[1])
-        elif a.startswith("-") and a != "--":
-            die_usage("stop", f"Unknown option: {a}")
-        else:
-            names.append(a)
-        i += 1
+    if _opt(opts, "t", "time") is not None:
+        timeout = _parse_timeout("stop", _opt(opts, "t", "time"))
 
     def _stop_one(name):
         print(engine.stop_container(rt, name, timeout=timeout))
@@ -522,21 +551,8 @@ def cmd_stop(rt: ContainerRuntime, store: Store, args):
 
 
 def cmd_wait(rt: ContainerRuntime, store: Store, args):
-    import time
-    rest = args.rest
-    names = []
-    i = 0
-    while i < len(rest):
-        a = rest[i]
-        if a in ("-c", "--condition"):
-            i += 1
-        elif a.startswith("--condition="):
-            pass
-        elif a.startswith("-") and a != "--":
-            die_usage("wait", f"Unknown option: {a}")
-        else:
-            names.append(a)
-        i += 1
+    _opts, names = _parse_simple_flags(
+        "wait", args.rest or [], value_opts=("c", "condition"))
     return _for_each_name(names, lambda n: print(engine.wait_container(rt, n)))
 
 
@@ -796,14 +812,8 @@ def die_usage(cmd, msg):
 
 
 def cmd_start(rt: ContainerRuntime, store: Store, args):
-    rest = args.rest
-    names = []
-    for a in rest:
-        if a in ("-a", "--attach"):
-            continue
-        if a.startswith("-") and a != "--":
-            die_usage("start", f"Unknown option: {a}")
-        names.append(a)
+    _opts, names = _parse_simple_flags(
+        "start", args.rest or [], bool_opts=("a", "attach"))
     return _for_each_name(
         names, lambda n: print(engine.start_container(rt, n)))
 
@@ -828,23 +838,9 @@ def _normalize_signal(cmd, sig):
 
 
 def cmd_kill(rt: ContainerRuntime, store: Store, args):
-    rest = args.rest
-    names = []
-    sig = "TERM"
-    i = 0
-    while i < len(rest):
-        a = rest[i]
-        if a in ("-s", "--signal"):
-            i += 1
-            sig = rest[i]
-        elif a.startswith("--signal="):
-            sig = a.split("=", 1)[1]
-        elif a.startswith("-") and a != "--":
-            die_usage("kill", f"Unknown option: {a}")
-        else:
-            names.append(a)
-        i += 1
-    sig = _normalize_signal("kill", sig)
+    opts, names = _parse_simple_flags(
+        "kill", args.rest or [], value_opts=("s", "signal"))
+    sig = _normalize_signal("kill", _opt(opts, "s", "signal") or "TERM")
 
     return _for_each_name(
         names, lambda n: engine.stop_container(rt, n, signal=sig))
@@ -1176,21 +1172,8 @@ def cmd_tag(rt: ContainerRuntime, store: Store, args):
 
 
 def cmd_restart(rt: ContainerRuntime, store: Store, args):
-    import time
-    rest = args.rest
-    names = []
-    i = 0
-    while i < len(rest):
-        a = rest[i]
-        if a in ("-t", "--time"):
-            i += 1
-        elif a.startswith("--time="):
-            pass
-        elif a.startswith("-") and a != "--":
-            die_usage("restart", f"Unknown option: {a}")
-        else:
-            names.append(a)
-        i += 1
+    _opts, names = _parse_simple_flags(
+        "restart", args.rest or [], value_opts=("t", "time"))
     return _for_each_name(
         names, lambda n: print(engine.restart_container(rt, n)))
 
