@@ -14,65 +14,13 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from lib import engine  # noqa: E402
+from lib.config import DEFAULT_CONFIG, load_config, resolve_run_root  # noqa: E402
 from lib.net import NetworkError  # noqa: E402
 from lib.util import dir_size, human_size, read_tail_lines, shq, wait_until
 from lib.runtime import ContainerRuntime, NoSuchContainerError, \
     RuntimeError_, no_such_container_msg  # noqa: E402
 from lib.store import RegistryError, Store  # noqa: E402
 VERSION = "0.1.0"
-
-DEFAULT_CONFIG = {
-    "runtime": "crun",
-    "store_root": "~/.local/share/podwisp",
-    "run_root": "",  # empty = auto-resolved (see resolve_run_root)
-}
-
-
-def resolve_run_root() -> str:
-    """Pick the first usable run_root.
-
-    Candidates, in order: PODWISP_RUN_ROOT, $XDG_RUNTIME_DIR/podwisp,
-    /run/user/<uid>/podwisp, /tmp/podwisp-<uid>, ~/.local/share/podwisp/run.
-    The overlay probe later decides whether the FS suits an upperdir, and
-    falls back to a copied rootfs when it does not.
-    """
-    candidates = []
-    env = os.environ.get("PODWISP_RUN_ROOT")
-    if env:
-        candidates.append(env)
-    xdg = os.environ.get("XDG_RUNTIME_DIR")
-    if xdg:
-        candidates.append(os.path.join(xdg, "podwisp"))
-    candidates.append(f"/run/user/{os.getuid()}/podwisp")
-    candidates.append(f"/tmp/podwisp-{os.getuid()}")
-    candidates.append(os.path.expanduser("~/.local/share/podwisp/run"))
-    for cand in candidates:
-        try:
-            probe = os.path.join(cand, ".probe-write")
-            os.makedirs(cand, exist_ok=True)
-            with open(probe, "w") as f:
-                f.write("ok")
-            os.remove(probe)
-            return cand
-        except OSError:
-            continue
-    return os.path.expanduser("~/.local/share/podwisp/run")
-
-
-def load_config():
-    path = os.path.expanduser("~/.config/podwisp/config.toml")
-    cfg = dict(DEFAULT_CONFIG)
-    if os.path.exists(path):
-        try:
-            import tomllib
-            with open(path, "rb") as f:
-                cfg.update(tomllib.load(f))
-        except (OSError, ValueError):
-            pass
-    if not cfg.get("run_root"):
-        cfg["run_root"] = resolve_run_root()
-    return cfg
-
 
 def _parse_network_opts(spec: str):
     """'<net>:alias=a,b' -> (net, [a, b]); captures compose service aliases."""

@@ -903,3 +903,52 @@ class TestShellQuoting(unittest.TestCase):
         joined = " ".join(cmd)
         self.assertIn("'lowerdir=/img dir/sha256:x/rootfs", joined)
         self.assertIn("/bundles/web/rootfs", joined)
+
+
+class TestConfigSingleRead(unittest.TestCase):
+    def setUp(self):
+        import lib.config as cfgmod
+        self.cfgmod = cfgmod
+        self.tmp = tempfile.mkdtemp(dir=_test_tmp())
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp
+        cfgmod._reset_cache()
+        self.cfgdir = os.path.join(self.tmp, ".config", "podwisp")
+        os.makedirs(self.cfgdir)
+
+    def tearDown(self):
+        import lib.config as cfgmod
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
+        cfgmod._reset_cache()
+
+    def _write(self, text):
+        path = os.path.join(self.cfgdir, "config.toml")
+        with open(path, "w") as f:
+            f.write(text)
+        st = os.stat(path)
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1000000))
+
+    def test_load_and_proxy_precedence(self):
+        self._write('store_root = "/custom/store"\nproxy = "http://p:1"\n')
+        with mock.patch.dict(os.environ, {"PODWISP_PROXY": "http://env:2"}):
+            self.assertEqual(self.cfgmod.load_config()["store_root"], "/custom/store")
+            self.assertEqual(self.cfgmod.proxy_setting(), "http://p:1")  # toml wins
+        self._write('store_root = "/other"' + chr(10))
+        # cache invalidated by mtime+size change
+        self.assertEqual(self.cfgmod.load_config()["store_root"], "/other")
+        with mock.patch.dict(os.environ, {"PODWISP_PROXY": "http://env:2"}):
+            self.assertEqual(self.cfgmod.proxy_setting(), "http://env:2")
+        os.environ.pop("PODWISP_PROXY", None)
+        os.environ.pop("https_proxy", None)
+        self.assertEqual(self.cfgmod.proxy_setting(),
+                         self.cfgmod.DEFAULT_PROXY)
+
+    def test_resolve_run_root_env_cached(self):
+        a = os.path.join(self.tmp, "ra"); b = os.path.join(self.tmp, "rb")
+        with mock.patch.dict(os.environ, {"PODWISP_RUN_ROOT": a}):
+            self.assertEqual(self.cfgmod.resolve_run_root(), a)
+        with mock.patch.dict(os.environ, {"PODWISP_RUN_ROOT": b}):
+            self.assertEqual(self.cfgmod.resolve_run_root(), b)

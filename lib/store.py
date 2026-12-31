@@ -60,18 +60,8 @@ def set_proxy(proxy: str):
 
 
 def get_proxy() -> str:
-    import tomllib
-    path = os.path.expanduser("~/.config/podwisp/config.toml")
-    if os.path.exists(path):
-        try:
-            with open(path, "rb") as f:
-                cfg = tomllib.load(f)
-            if cfg.get("proxy"):
-                return cfg["proxy"]
-        except (OSError, ValueError):
-            pass
-    return os.environ.get("PODWISP_PROXY") or os.environ.get("https_proxy") \
-        or "http://127.0.0.1:31081"  # default proxy (127.1:31081)
+    from lib.config import proxy_setting
+    return proxy_setting()
 
 
 class Reference:
