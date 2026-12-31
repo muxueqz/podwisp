@@ -5,7 +5,7 @@ import os
 import sys
 
 from lib import engine, net
-from lib.cliutil import _parse_simple_flags, die, die_error, die_usage, group_sub, no_such_container
+from lib.cliutil import _opt, _parse_simple_flags, die, die_error, die_usage, group_sub, no_such_container
 from lib.runtime import ContainerRuntime, RuntimeError_
 from lib.store import Store
 from lib.util import dir_size, human_size

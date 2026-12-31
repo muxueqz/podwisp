@@ -1240,3 +1240,23 @@ class TestPullAuthFlow(unittest.TestCase):
             data, _, headers, _ = store._pull_manifest(sm.Reference("reg.example/img:v1"))
         self.assertEqual(len(seen), 1)
         self.assertEqual(headers["Authorization"], "Basic dXNlcjpwYXNz")
+
+
+class TestNetworkLsRegression(unittest.TestCase):
+    def test_network_ls_and_create(self):
+        import subprocess
+        import sys
+        env = dict(os.environ)
+        env["HOME"] = _test_tmp()
+        env["XDG_RUNTIME_DIR"] = _test_tmp()
+        def cli(*a):
+            return subprocess.run([sys.executable, "podwisp.py", *a],
+                                  capture_output=True, text=True, env=env, timeout=60)
+        r = cli("network", "create", "--ipv6", "nettest1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = cli("network", "ls")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("nettest1", r.stdout)
+        r = cli("network", "ls", "--format", "{{.Name}}")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("nettest1", r.stdout)
