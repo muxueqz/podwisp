@@ -18,7 +18,9 @@ import time
 from shlex import join as shlex_join
 
 from lib import net
+from lib.state import ContainerState
 from lib.store import Store
+from lib.util import overlay_opts, wait_until
 
 
 class Runtime_(Exception):
@@ -57,8 +59,20 @@ def no_such_container_msg(name: str) -> str:
     return (f'no container with name or ID "{name}" found: no such container')
 
 
+class NoSuchContainerError(RuntimeError_):
+    """Missing container: CLI maps to podman-style Error + exit 125,
+    the HTTP server maps to 404. Subclasses RuntimeError_ so existing
+    generic handlers keep working."""
+
+    def __init__(self, name: str):
+        super().__init__(no_such_container_msg(name))
+        self.container = name
+
+
 class ContainerRuntime:
     """Unified wrapper over any OCI runtime (crun/runc/youki/krun)."""
+
+    _probe_cache = {}  # run_root -> bool, for long-lived processes (serve)
 
     def __init__(self, runtime: str = "crun", run_root: str = None, store: Store = None):
         self.runtime = runtime
@@ -66,22 +80,17 @@ class ContainerRuntime:
         self.store = store
         self.bundles = os.path.join(self.run_root, "bundles")
         os.makedirs(self.bundles, exist_ok=True)
-        self.containers_file = os.path.join(self.run_root, "containers.json")
-        self.overlay_ok = self._probe_overlay()
+        self.state = ContainerState(self.run_root)
+        self.containers_file = self.state.path
+        self.overlay_ok = self._probe_overlay_cached()
 
     # ---------- Metadata ----------
 
     def _load_containers(self) -> dict:
-        if os.path.exists(self.containers_file):
-            with open(self.containers_file) as f:
-                return json.load(f)
-        return {}
+        return self.state.load()
 
     def _save_containers(self, ctrs: dict):
-        tmp = self.containers_file + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(ctrs, f, indent=2)
-        os.replace(tmp, self.containers_file)
+        self.state.save(ctrs)
 
     def _meta_path(self, name: str) -> str:
         return os.path.join(self.bundles, name, "meta.json")
@@ -90,17 +99,29 @@ class ContainerRuntime:
         """Persistent container stdout/stderr (podman logs source)."""
         return os.path.join(self.bundles, self._canon(name), "container.log")
 
-    def refresh_hosts_files(self):
+    def _raw_status(self, cname: str) -> str:
+        """crun state for a real container name (no state-file reload)."""
+        try:
+            ret = self._crun("state", cname)
+            return json.loads(ret.stdout).get("status", "unknown").lower()
+        except (RuntimeError_, json.JSONDecodeError):
+            return "unknown"
+
+    def _running_set(self, ctrs: dict) -> set:
+        return {n for n in ctrs if self._raw_status(n) == "running"}
+
+    def refresh_hosts_files(self, ctrs=None, running=None):
         """Container DNS (host-network path): write the names/aliases of the
         group's running containers -> 127.0.0.1 into each container upper's
         /etc/hosts managed block. Fully refreshed after create and start;
         user-defined networks use aardvark-dns instead."""
-        ctrs = self._load_containers()
+        if ctrs is None:
+            ctrs = self._load_containers()
+        if running is None:
+            running = self._running_set(ctrs)
         entries = []
         for cname, meta in ctrs.items():
-            if meta.get("network", "host") != "host":
-                continue
-            if self.status(cname) != "running":
+            if meta.get("network", "host") != "host" or cname not in running:
                 continue
             entries.append(("127.0.0.1", [cname] + list(meta.get("aliases") or [])))
         begin = "# podwisp-dns-begin"
@@ -126,43 +147,63 @@ class ContainerRuntime:
                         kept.append(line)
                 block = [begin] + [f"{ip} {' '.join(ns)}" for ip, ns in entries] \
                     + [end]
-                with open(hosts_path, "w") as f:
-                    f.write("\n".join(kept + block) + "\n")
+                content = "\n".join(kept + block) + "\n"
+                if content != base:  # skip pointless rewrites (mtime churn)
+                    os.makedirs(os.path.dirname(hosts_path), exist_ok=True)
+                    with open(hosts_path, "w") as f:
+                        f.write(content)
             except OSError:
                 continue
 
-    def refresh_network_dns(self, netname: str = None):
+    def refresh_network_dns(self, netname: str = None, ctrs=None, running=None):
         """Sync the user network's aardvark config (shared-netns fallback
         path): running containers (containers.json + bundle meta, two
         sources) -> one config file per network, hot-reloaded via SIGHUP.
         The netavark path maintains its own config on every setup."""
         nets = net.load_networks(self.run_root)
         targets = [netname] if netname else list(nets)
+        if ctrs is None:
+            ctrs = self._load_containers()
+        # merge bundle metas not yet in containers.json (one directory scan)
+        merge_added = []
+        if os.path.isdir(self.bundles):
+            for fname in os.listdir(self.bundles):
+                if fname in ctrs:
+                    continue
+                mpath = os.path.join(self.bundles, fname, "meta.json")
+                if os.path.isfile(mpath):
+                    try:
+                        with open(mpath) as f:
+                            ctrs[fname] = json.load(f)
+                        merge_added.append(fname)
+                    except (OSError, ValueError):
+                        pass
+        if running is None:
+            running = self._running_set(ctrs)
+        elif merge_added:
+            # bundle-only containers were not in the caller's sweep
+            running = running | {n for n in merge_added
+                                 if self._raw_status(n) == "running"}
         for nname in targets:
             if nname not in nets:
                 continue
-            ctrs = self._load_containers()
-            if os.path.isdir(self.bundles):
-                for fname in os.listdir(self.bundles):
-                    mpath = os.path.join(self.bundles, fname, "meta.json")
-                    if os.path.isfile(mpath) and fname not in ctrs:
-                        try:
-                            with open(mpath) as f:
-                                ctrs[fname] = json.load(f)
-                        except (OSError, ValueError):
-                            pass
-            entries = []
-            for cname, meta in ctrs.items():
-                if meta.get("network") != nname:
-                    continue
-                if self.status(cname) != "running":
-                    continue
-                entries.append((cname,
-                                [cname] + list(meta.get("aliases") or [])))
+            entries = [(cname, [cname] + list(meta.get("aliases") or []))
+                       for cname, meta in ctrs.items()
+                       if meta.get("network") == nname and cname in running]
             net.refresh_aardvark(self.run_root, nname, entries)
 
-    def get(self, name: str):
+    def refresh_dns_all(self, netname: str = None):
+        """One snapshot + one status sweep feeding both DNS refreshes
+        (previously each reloaded containers.json and re-ran crun state
+        for every container)."""
         ctrs = self._load_containers()
+        running = self._running_set(ctrs)
+        self.refresh_network_dns(netname, ctrs=dict(ctrs), running=running)
+        self.refresh_hosts_files(ctrs, running)
+
+    def get(self, name: str, ctrs=None):
+        if ctrs is None:
+            ctrs = self._load_containers()
         if name in ctrs:
             return ctrs[name]
         # Unique prefix match for the podman-like ids shown by ps (12/64 hex
@@ -176,13 +217,31 @@ class ContainerRuntime:
                 return ctrs[hits[0]]
         return None
 
-    def _canon(self, name: str) -> str:
+    def require(self, name: str):
+        """(canon_name, meta) for a ref, or raise NoSuchContainerError.
+        One state load serves the exact-match and hex-prefix lookups."""
+        ctrs = self._load_containers()
+        if name in ctrs:
+            return name, ctrs[name]
+        canon = self._canon(name, ctrs)
+        if canon in ctrs:
+            return canon, ctrs[canon]
+        raise NoSuchContainerError(name)
+
+    def _canon(self, name: str, ctrs=None) -> str:
         """Real container name for a ref: exact match, else the unique hex
         id prefix shown by ps. Bundle/crun-state paths are keyed by it."""
-        if name in self._load_containers():
+        if ctrs is None:
+            ctrs = self._load_containers()
+        if name in ctrs:
             return name
-        meta = self.get(name)
-        return (meta or {}).get("name") or name
+        if len(name) >= 12 and all(c in "0123456789abcdef" for c in name):
+            import hashlib
+            hits = [k for k in ctrs
+                    if hashlib.sha256(k.encode()).hexdigest().startswith(name)]
+            if len(hits) == 1:
+                return hits[0]
+        return name
 
     def list(self):
         return self._load_containers()
@@ -198,8 +257,8 @@ class ContainerRuntime:
         inherited by crun and its children, living as long as the container
         process.
         """
-        ovl = (f"lowerdir={self.store.image_dir(self._bundle_image(bundle))}/rootfs,"
-               f"upperdir={bundle}/upper,workdir={bundle}/work,userxattr")
+        ovl = overlay_opts(f"{self.store.image_dir(self._bundle_image(bundle))}/rootfs",
+                           f"{bundle}/upper", f"{bundle}/work")
         crun_args = list(crun_args)
         if self.overlay_ok:
             inner = (f"mount -t overlay overlay -o {ovl} {bundle}/rootfs "
@@ -221,14 +280,43 @@ class ContainerRuntime:
             crun_args.insert(1, "--detach")
         base_cmd = self._crun_cmd(*crun_args)
         wrapped = net.wrap_network_cmd(network, base_cmd, ports)
-        ovl = (f"lowerdir={self.store.image_dir(meta['image'])}/rootfs,"
-               f"upperdir={bundle}/upper,workdir={bundle}/work,userxattr")
+        ovl = overlay_opts(f"{self.store.image_dir(meta['image'])}/rootfs",
+                           f"{bundle}/upper", f"{bundle}/work")
         if self.overlay_ok:
             inner = (f"mount -t overlay overlay -o {ovl} {bundle}/rootfs "
                      f"&& exec {shlex_join(wrapped)}")
             return ["unshare", "--user", "--map-root-user", "--mount", "--", "sh", "-c", inner]
         inner = f"exec {shlex_join(wrapped)}"
         return ["sh", "-c", inner]
+
+    def _probe_overlay_cached(self) -> bool:
+        """Overlay probe result: in-process cache, then a run_root marker
+        file (survives across CLI invocations), else probe for real.
+        PODWISP_FORCE_PROBE=1 bypasses both caches."""
+        key = os.path.realpath(self.run_root)
+        if os.environ.get("PODWISP_FORCE_PROBE"):
+            ok = self._probe_overlay()
+            self._probe_cache[key] = ok
+            return ok
+        if key in self._probe_cache:
+            return self._probe_cache[key]
+        marker = os.path.join(self.run_root, ".overlay-probe")
+        try:
+            with open(marker) as f:
+                cached = f.read().strip()
+            if cached in ("ok", "fail"):
+                self._probe_cache[key] = cached == "ok"
+                return self._probe_cache[key]
+        except OSError:
+            pass
+        ok = self._probe_overlay()
+        self._probe_cache[key] = ok
+        try:
+            from lib.util import atomic_write_bytes
+            atomic_write_bytes(marker, b"ok" if ok else b"fail")
+        except OSError:
+            pass
+        return ok
 
     def _probe_overlay(self) -> bool:
         """Probe whether this environment supports overlay mounting inside a
@@ -412,12 +500,16 @@ class ContainerRuntime:
                          "merged": merged},
                         netavark_cmd=nv_cmd)
                     out = os.path.join(state, "netavark-out.json")
-                    deadline = time.time() + 5
-                    while not os.path.exists(out) and time.time() < deadline:
+
+                    def _nv_done():
+                        # True also when the keeper died (wait_until then
+                        # returns and the exists-check below raises)
                         if keeper["pid"] and not os.path.exists(
                                 f"/proc/{keeper['pid']}"):
-                            break
-                        time.sleep(0.1)
+                            return True
+                        return os.path.exists(out)
+
+                    wait_until(_nv_done, 5, 0.1)
                     if not os.path.exists(out):
                         try:
                             with open(os.path.join(state, "netavark.log")) as f:
@@ -548,11 +640,8 @@ class ContainerRuntime:
             json.dump(meta, f, indent=2)
         # Container DNS: host network uses the /etc/hosts managed block (the
         # group's running container names/aliases)
-        if meta.get("net_driver") == "shared":
-            self.refresh_network_dns(meta["network"])
-        self.refresh_hosts_files()
-        ctrs[name] = meta
-        self._save_containers(ctrs)
+        self.state.put(name, meta)
+        self.refresh_dns_all(meta["network"] if meta.get("net_driver") == "shared" else None)
         return name
 
     def _crun_cmd(self, *cmd_args) -> list:
@@ -574,7 +663,7 @@ class ContainerRuntime:
         import time
         meta = self.get(name)
         if not meta:
-            raise RuntimeError_(no_such_container_msg(name))
+            raise NoSuchContainerError(name)
         # The bundle/netns/crun paths are keyed by the real container name
         name = meta.get("name") or name
         bundle = os.path.join(self.bundles, name)
@@ -614,17 +703,18 @@ class ContainerRuntime:
                 # the netns entry happens via nsenter on the crun line below
                 # (config.json declares no network ns — this avoids crun's
                 # EPERM on ns-file open in nested sandboxes)
-                ovl = (f"lowerdir={self.store.image_dir(meta['image'])}/rootfs,"
-                       f"upperdir={bundle}/upper,workdir={bundle}/work,userxattr")
+                ovl = overlay_opts(
+                    f"{self.store.image_dir(meta['image'])}/rootfs",
+                    f"{bundle}/upper", f"{bundle}/work")
                 script_lines.append(
                     f"mount -t overlay overlay -o {ovl} {bundle}/rootfs || exit 1")
         else:
             # host network: mount the overlay inside nsd before crun
             script_lines.append(
-                f"mount -t overlay overlay -o "
-                f"lowerdir={self.store.image_dir(meta['image'])}/rootfs,"
-                f"upperdir={bundle}/upper,workdir={bundle}/work,userxattr "
-                f"{bundle}/rootfs || exit 1")
+                f"mount -t overlay overlay -o " +
+                overlay_opts(f"{self.store.image_dir(meta['image'])}/rootfs",
+                             f"{bundle}/upper", f"{bundle}/work") +
+                f" {bundle}/rootfs || exit 1")
         # stop-then-start flow: leftover crun state (stopped/created) makes
         # run fail with "already exists" — clear the state before run (the
         # config.json stays in the bundle)
@@ -667,22 +757,15 @@ class ContainerRuntime:
             f.write("\n".join(script_lines) + "\n")
         log = os.path.join(self.run_root, f"start-{name}.log")
         net.run_in_nsd(self.run_root, script_path, log)
-        deadline = time.time() + 8
-        while time.time() < deadline:
-            st = self.status(name)
-            if st in ("running", "stopped"):
-                break
-            time.sleep(0.2)
+        wait_until(lambda: self.status(name) in ("running", "stopped"), 8, 0.2)
+        st = self.status(name)
         if st not in ("running", "stopped"):
             raise RuntimeError_(f"start {name}: not running, see {log}")
         meta["status"] = "running"
-        ctrs[name] = meta
-        self._save_containers(ctrs)
-        if meta.get("net_driver") == "shared":
-            self.refresh_network_dns(meta["network"])
-        # Refresh the group's hosts files once the new container is in place
-        # (a late-started container becomes resolvable immediately)
-        self.refresh_hosts_files()
+        self.state.put(name, meta)
+        # Refresh DNS once the new container is in place (a late-started
+        # container becomes resolvable immediately)
+        self.refresh_dns_all(meta["network"] if meta.get("net_driver") == "shared" else None)
 
     def foreground_cmd(self, name: str) -> list:
         """Foreground run: returns the start command (host uses the unshare
@@ -693,22 +776,37 @@ class ContainerRuntime:
             return self._crun_cmd("run", "--bundle", bundle, name)
         return self._start_cmd(name, detach=False)
 
-    def status(self, name: str) -> str:
-        name = self._canon(name)
+    def state_info(self, name: str) -> dict:
+        """One crun state call -> {"status": ..., "pid": ...} (shared by
+        status() and inspect, which previously each called it)."""
         try:
-            ret = self._crun("state", name)
-            state = json.loads(ret.stdout)
-            return state.get("status", "unknown").lower()
-        except (RuntimeError_, json.JSONDecodeError):
-            return "unknown"
+            ret = self._crun("state", self._canon(name))
+            st = json.loads(ret.stdout)
+            return {"status": (st.get("status") or "unknown").lower(),
+                    "pid": int(st.get("pid") or 0)}
+        except (RuntimeError_, json.JSONDecodeError, ValueError, AttributeError):
+            return {"status": "unknown", "pid": 0}
 
-    def stop(self, name: str, signal_: str = "TERM"):
-        self._crun("kill", self._canon(name), signal_, check=False)
+    def status(self, name: str) -> str:
+        return self.state_info(name)["status"]
+
+    def stop(self, name: str, signal_: str = "TERM", timeout=None):
+        """Send signal_ to a container (must exist, else
+        NoSuchContainerError). Leniency for already-stopped containers is
+        kept (crun kill failure ignored); when timeout is given, wait that
+        long for exit and escalate to KILL (podman stop -t semantics)."""
+        canon, _meta = self.require(name)
+        self._crun("kill", canon, signal_, check=False)
+        if timeout is not None:
+            if wait_until(lambda: self._raw_status(canon) != "running",
+                          timeout, 0.1):
+                return
+            self._crun("kill", canon, "KILL", check=False)
 
     def delete(self, name: str):
         # The bundle, crun state and containers.json are all keyed by the
         # real name; a ps-shown hex id prefix must resolve first
-        name = self._canon(name)
+        name, _meta = self.require(name)
         self._crun("delete", name, check=False)
         # A failed start leaves crun state dirs that make later runs fail
         # with "cannot open status file"
@@ -735,46 +833,46 @@ class ContainerRuntime:
                 pass
             subprocess.run(["umount", os.path.join(bundle, "rootfs")], capture_output=True)
             shutil.rmtree(bundle, ignore_errors=True)
-        ctrs = self._load_containers()
-        ctrs.pop(name, None)
-        self._save_containers(ctrs)
+        self.state.remove(name)
         # The shared-netns network's aardvark entries sync with the container
         # deletion; the hosts managed block is refreshed too
-        self.refresh_network_dns()
-        self.refresh_hosts_files()
+        self.refresh_dns_all()
 
     def set_network(self, name: str, network: str):
         """network connect/disconnect (stopped containers only): update the
         meta's network."""
         meta = self.get(name)
         if not meta:
-            raise RuntimeError_(no_such_container_msg(name))
+            raise NoSuchContainerError(name)
         name = meta.get("name") or name
         if self.status(name) == "running":
             raise RuntimeError_(
                 f"cannot change network of running container: {name} "
                 f"(stop it first)")
         meta["network"] = network
-        self._save_containers(ctrs)
+        self.state.put(name, meta)
         with open(self._meta_path(name), "w") as f:
             json.dump(meta, f, indent=2)
-        self.refresh_network_dns()
-        self.refresh_hosts_files()
+        self.refresh_dns_all()
 
     def rename(self, old: str, new: str):
         """Rename a stopped container: sync the bundle dir, crun state and
         the state files."""
         meta = self.get(old)
         if not meta:
-            raise RuntimeError_(no_such_container_msg(old))
+            raise NoSuchContainerError(old)
         old = meta.get("name") or old
         if self.status(old) == "running":
             raise RuntimeError_(f"cannot rename running container: {old}")
-        if new in ctrs:
-            raise RuntimeError_(f"container name already in use: {new}")
-        meta["name"] = new
-        ctrs[new] = ctrs.pop(old)
-        self._save_containers(ctrs)
+        def _rename_in(ctrs):
+            if new in ctrs:
+                raise RuntimeError_(f"container name already in use: {new}")
+            renamed = dict(meta)
+            renamed["name"] = new
+            ctrs.pop(old, None)
+            ctrs[new] = renamed
+            return renamed
+        meta = self.state.update(_rename_in)
         old_bundle = os.path.join(self.bundles, old)
         new_bundle = os.path.join(self.bundles, new)
         if os.path.isdir(old_bundle):
@@ -832,8 +930,8 @@ class ContainerRuntime:
         lines = []
         if self.overlay_ok and meta.get("image"):
             img_dir = self.store.image_dir(meta["image"])
-            ovl = (f"lowerdir={img_dir}/rootfs,upperdir={bundle}/upper,"
-                   f"workdir={bundle}/work,userxattr")
+            ovl = overlay_opts(f"{img_dir}/rootfs",
+                               f"{bundle}/upper", f"{bundle}/work")
             lines.append(
                 f"mount -t overlay overlay -o {ovl} {rootfs} || "
                 "{ echo 'podwisp: exec: overlay mount failed' >&2; exit 125; }")
@@ -891,17 +989,12 @@ class ContainerRuntime:
                         + shlex_quote(inner) + "\n"
                         "echo $? > " + done + "\n")
             net.run_in_nsd(self.run_root, script_path, log_path)
-            import time as _t
-            deadline = _t.time() + 60
             code = 1
-            while _t.time() < deadline:
-                if os.path.exists(done):
-                    try:
-                        code = int(open(done).read().strip())
-                    except (OSError, ValueError):
-                        code = 1
-                    break
-                _t.sleep(0.1)
+            if wait_until(lambda: os.path.exists(done), 60, 0.1):
+                try:
+                    code = int(open(done).read().strip())
+                except (OSError, ValueError):
+                    code = 1
             try:
                 sys.stdout.write(open(log_path).read())
             except OSError:

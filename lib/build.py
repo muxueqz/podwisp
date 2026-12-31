@@ -27,6 +27,7 @@ import subprocess
 import sys
 
 from lib.runtime import RuntimeError_, copy_host_resolv
+from lib.util import copy_tree_fast
 
 
 def parse_dockerfile(path: str) -> list:
@@ -131,21 +132,9 @@ class PythonBuilder:
         return self.store.image_dir(image_id)
 
     def _commit(self, cache_key: str, rootfs_src: str, config: dict) -> str:
-        """Commit a rootfs + config as a new internal image; returns image_id."""
-        img_dir = self._image_dir(cache_key)
-        if os.path.isdir(os.path.join(img_dir, "rootfs")):
-            return cache_key  # cache hit
-        tmp = img_dir + ".tmp." + str(os.getpid())
-        os.makedirs(tmp, exist_ok=True)
-        shutil.copytree(rootfs_src, os.path.join(tmp, "rootfs"),
-                        symlinks=True, dirs_exist_ok=True)
-        with open(os.path.join(tmp, "config.json"), "w") as f:
-            # Same shape as registry-pulled images: {"config": {...}}
-            json.dump({"config": config}, f)
-        with open(os.path.join(tmp, "manifest.json"), "w") as f:
-            json.dump({"podwispBuilt": True}, f)
-        os.replace(tmp, img_dir)
-        return cache_key
+        """Commit a rootfs + config as a new internal image (shared with
+        load/commit via Store.create_image); the cache key is the image id."""
+        return self.store.create_image(rootfs_src, config, image_id=cache_key)
 
     def _run_in_container(self, rootfs: str, command: list, env: list):
         """Run a RUN instruction inside a crun container (the rootfs is a
@@ -261,9 +250,7 @@ class PythonBuilder:
             # written directly by RUN missing the wrapper)
             json.dump({"config": st["cfg"]}, f)
         if tag:
-            ref_file = os.path.join(self.store.refs, tag.replace("/", "_"))
-            with open(ref_file, "w") as f:
-                f.write(final_id)
+            self.store.write_ref(tag, final_id)
         return final_id
 
     # ---------- Instruction handlers (dict dispatch) ----------
@@ -313,9 +300,7 @@ class PythonBuilder:
         work = st["cached_dir"]  # build directly into the target (idempotent)
         if os.path.isdir(work):
             shutil.rmtree(work)
-        os.makedirs(os.path.join(work, "rootfs"), exist_ok=True)
-        shutil.copytree(st["rootfs"], os.path.join(work, "rootfs"),
-                        symlinks=True, dirs_exist_ok=True)
+        copy_tree_fast(st["rootfs"], os.path.join(work, "rootfs"))
         # ARG values are exposed to RUN as environment variables (Docker
         # semantics)
         env = list(st["cfg"].get("Env") or []) + \
@@ -348,9 +333,7 @@ class PythonBuilder:
         work = st["cached_dir"]
         if os.path.isdir(work):
             shutil.rmtree(work)
-        os.makedirs(os.path.join(work, "rootfs"), exist_ok=True)
-        shutil.copytree(st["rootfs"], os.path.join(work, "rootfs"),
-                        symlinks=True, dirs_exist_ok=True)
+        copy_tree_fast(st["rootfs"], os.path.join(work, "rootfs"))
         # Heredoc form: strip the <<DELIM marker so it is not parsed as a src
         if heredocs:
             argstr = re.sub(r"<<-?\s*[A-Za-z_][A-Za-z0-9_]*", "",

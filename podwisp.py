@@ -13,9 +13,11 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from lib import engine  # noqa: E402
 from lib.net import NetworkError  # noqa: E402
-from lib.runtime import ContainerRuntime, RuntimeError_, \
-    no_such_container_msg  # noqa: E402
+from lib.util import dir_size, human_size, read_tail_lines, wait_until
+from lib.runtime import ContainerRuntime, NoSuchContainerError, \
+    RuntimeError_, no_such_container_msg  # noqa: E402
 from lib.store import RegistryError, Store  # noqa: E402
 VERSION = "0.1.0"
 
@@ -264,9 +266,7 @@ def cmd_run(rt: ContainerRuntime, store: Store, args, create_only=False):
 
 
 def _container_id(name: str) -> str:
-    """Stable podman-like container id: sha256 of the name (64 hex)."""
-    import hashlib
-    return hashlib.sha256(name.encode()).hexdigest()
+    return engine.container_id(name)
 
 
 def _ps_status(status: str, created: str) -> str:
@@ -311,10 +311,9 @@ def cmd_ps(rt: ContainerRuntime, store: Store, args):
             die_usage("ps", f"Unknown option: {a}")
         i += 1
 
-    ctrs = rt.list()
     rows = []
-    for name, meta in ctrs.items():
-        status = rt.status(name) if meta["status"] == "running" else meta["status"]
+    for entry in engine.list_containers(rt):
+        name, meta, status = entry["name"], entry["meta"], entry["status"]
         labels = meta.get("labels") or {}
         if any(labels.get(k) != v for k, v in filters.items()):
             continue
@@ -375,31 +374,11 @@ def _tmpl_eval(fmt: str, obj) -> str:
 
 
 def _port_bindings(ports):
-    """'host:container' / 'ip:host:container' publish specs -> the podman
-    PortBindings/Ports map."""
-    out = {}
-    for p in ports or []:
-        parts = p.split(":")
-        if len(parts) == 2:
-            hip, hport, cport = "", parts[0], parts[1]
-        elif len(parts) == 3:
-            hip, hport, cport = parts
-        else:
-            continue
-        proto = "tcp"
-        if "/" in cport:
-            cport, _, proto = cport.partition("/")
-        out.setdefault(f"{cport}/{proto}", []).append(
-            {"HostIp": hip, "HostPort": hport})
-    return out
+    return engine.port_bindings(ports)
 
 
 def _rfc3339(ts):
-    """Unix timestamp -> RFC3339 string ('' when unset)."""
-    if not ts:
-        return ""
-    from datetime import datetime, timezone
-    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+    return engine.rfc3339(ts)
 
 
 def cmd_inspect(rt: ContainerRuntime, store: Store, args):
@@ -467,86 +446,18 @@ def cmd_inspect(rt: ContainerRuntime, store: Store, args):
             print(json.dumps(out, indent=2))
         return 0
 
-    # ---------- container inspect (podman-shaped) ----------
-    ctrs = rt.list()
+    # ---------- container inspect (podman-shaped, via shared engine) ----------
     if fmt == "{{.State.Status}}":
         for name in names:
-            meta = rt.get(name)
-            status = rt.status(meta.get("name") or name) if meta else "unknown"
-            print(status)
+            obj = engine.inspect_container(rt, store, name)
+            print(obj["State"]["Status"] if obj else no_such_container(name))
         return 0
     out = []
     for name in names:
-        meta = rt.get(name)
-        if not meta:
+        obj = engine.inspect_container(rt, store, name)
+        if obj is None:
             no_such_container(name)
-        # ps-shown hex id prefixes resolve through rt.get; the crun state and
-        # bundle paths are keyed by the real container name
-        cname = meta.get("name") or name
-        status = rt.status(cname)
-        pid = 0
-        try:
-            st = json.loads(rt._crun("state", cname, check=False).stdout
-                            or "{}")
-            pid = int(st.get("pid") or 0)
-        except (ValueError, AttributeError, RuntimeError_):
-            pid = 0
-        try:
-            oci = (store.image_config(meta.get("image") or "")
-                   or {}).get("config") or {}
-        except OSError:
-            oci = {}
-        inner = oci.get("config") or {}
-        port_bindings = _port_bindings(meta.get("ports"))
-        image_ref = meta.get("image_ref") or meta.get("image")
-        out.append({
-            # Same id as the ps CONTAINER ID column (sha256 of the name)
-            "Id": _container_id(cname),
-            "Created": _rfc3339(meta.get("created_at")),
-            "Path": (meta.get("command") or [""])[0],
-            "Args": (meta.get("command") or [""])[1:],
-            "State": {
-                "Status": status,
-                "Running": status == "running",
-                "Paused": False,
-                "Restarting": False,
-                "OOMKilled": False,
-                "Dead": False,
-                "Pid": pid,
-                "ExitCode": 0,
-                "StartedAt": _rfc3339(meta.get("created_at"))
-                             if status == "running" else "",
-                "FinishedAt": "",
-            },
-            "Image": image_ref,
-            "ImageName": image_ref,
-            "ImageID": meta.get("image"),
-            "Name": "/" + cname,
-            "Platform": {"architecture": oci.get("architecture") or "amd64",
-                         "os": oci.get("os") or "linux"},
-            "HostConfig": {
-                "NetworkMode": meta.get("network") or "host",
-                "Binds": [f"{m['source']}:{m['destination']}"
-                          for m in meta.get("mounts", [])],
-                "PortBindings": port_bindings,
-            },
-            "Mounts": [{"Type": "bind", "Source": m["source"],
-                        "Destination": m["destination"],
-                        "RW": bool(m.get("rw", True))}
-                       for m in meta.get("mounts", [])],
-            "NetworkSettings": {
-                "Ports": port_bindings,
-                "Networks": {(meta.get("network") or "host"): {}},
-            },
-            "Config": {
-                "Env": inner.get("Env") or [],
-                "Cmd": inner.get("Cmd"),
-                "Image": image_ref,
-                "WorkingDir": meta.get("cwd") or "/",
-                "Labels": {**(inner.get("Labels") or {}),
-                           **(meta.get("labels") or {})},
-            },
-        })
+        out.append(obj)
     if fmt and fmt != "json" and "{{" in fmt:
         for obj in out:
             print(_tmpl_eval(fmt, obj))
@@ -571,34 +482,53 @@ def cmd_rm(rt: ContainerRuntime, store: Store, args):
         else:
             names.append(a)
         i += 1
-    for name in names:
+    def _rm_one(name):
         if force:
             try:
                 rt.stop(name)
             except Exception:
-                pass
+                pass  # best-effort stop; delete below surfaces missing
         rt.delete(name)
-    return 0
+    return _for_each_name(names, _rm_one)
+
+
+def _parse_timeout(cmd, value):
+    try:
+        t = int(value)
+        if t < 0:
+            raise ValueError
+    except ValueError:
+        die_usage(cmd, f"invalid timeout value: {value}")
+    return t
 
 
 def cmd_stop(rt: ContainerRuntime, store: Store, args):
     rest = args.rest
     names = []
+    timeout = None
     i = 0
     while i < len(rest):
         a = rest[i]
         if a in ("-t", "--time"):
             i += 1
+            if i >= len(rest):
+                die_usage("stop", "stop: --time requires a value")
+            timeout = _parse_timeout("stop", rest[i])
         elif a.startswith("--time="):
-            pass
+            timeout = _parse_timeout("stop", a.split("=", 1)[1])
         elif a.startswith("-") and a != "--":
             die_usage("stop", f"Unknown option: {a}")
         else:
             names.append(a)
         i += 1
-    for name in names:
-        rt.stop(name)
+
+    def _stop_one(name):
+        if timeout is None:
+            rt.stop(name)
+        else:
+            rt.stop(name, timeout=timeout)
         print(name)
+    return _for_each_name(names, _stop_one)
 
 
 def cmd_wait(rt: ContainerRuntime, store: Store, args):
@@ -617,22 +547,16 @@ def cmd_wait(rt: ContainerRuntime, store: Store, args):
         else:
             names.append(a)
         i += 1
-    for name in names:
-        while rt.status(name) == "running":
-            time.sleep(0.5)
+    def _wait_one(name):
+        rt.require(name)  # missing container: podman error, exit 125
+        wait_until(lambda: rt.status(name) != "running", timeout=86400,
+                   interval=0.5)
         print(name)
+    return _for_each_name(names, _wait_one)
 
 
 def rel_time(ts: float) -> str:
-    """podman-style relative time: '2 hours ago'."""
-    import time
-    delta = max(0, int(time.time() - ts))
-    for unit, secs in (("second", 1), ("minute", 60), ("hour", 60 * 60),
-                       ("day", 24 * 60 * 60), ("week", 7 * 24 * 60 * 60),
-                       ("month", 30 * 24 * 60 * 60), ("year", 365 * 24 * 60 * 60)):
-        if delta < secs * 2 or unit == "year":
-            n = max(1, delta // secs)
-            return f"{n} {unit}{'s' if n != 1 else ''} ago"
+    return engine.rel_time(ts)
 
 
 def cmd_images(rt: ContainerRuntime, store: Store, args):
@@ -674,20 +598,22 @@ def cmd_images(rt: ContainerRuntime, store: Store, args):
         return repo, tag
 
     rows = []
-    for fn in sorted(os.listdir(store.refs)):
-        with open(os.path.join(store.refs, fn)) as f:
-            img_id = f.read().strip().replace("sha256:", "")
+    size_cache = {}  # img_id -> human size: multiple refs share one walk, no du subprocess
+    for fn, full_id in store.list_refs().items():
+        img_id = full_id.replace("sha256:", "")
         repo, tag = parse_ref_display(fn)
-        img_dir = os.path.join(store.images, ("sha256:" + img_id).replace(":", "_"))
+        img_dir = store.image_dir("sha256:" + img_id)
         try:
             created = rel_time(os.stat(os.path.join(img_dir, "rootfs")).st_mtime)
         except OSError:
             created = "-"
-        try:
-            size = subprocess.run(["du", "-sh", img_dir], capture_output=True,
-                                  text=True).stdout.split()[0]
-        except (OSError, IndexError):
+        if quiet:
             size = "-"
+        else:
+            if img_id not in size_cache:
+                size_cache[img_id] = human_size(dir_size(img_dir)) \
+                    if os.path.isdir(img_dir) else "-"
+            size = size_cache[img_id]
         rows.append({"Repository": repo, "Tag": tag, "ID": img_id[:12],
                      "Created": created, "Size": size, "IDFull": img_id})
     if quiet:
@@ -760,15 +686,7 @@ def cmd_rmi(rt: ContainerRuntime, store: Store, args):
             except (OSError, ValueError):
                 pass
 
-    def ref_targets():
-        out = {}
-        if os.path.isdir(store.refs):
-            for fname in os.listdir(store.refs):
-                path = os.path.join(store.refs, fname)
-                if os.path.isfile(path):
-                    with open(path) as f:
-                        out[fname] = f.read().strip()
-        return out
+    ref_targets = store.list_refs
 
     def check_not_in_use(img_id):
         """podman semantics: a failed rmi changes no state; validate before
@@ -781,7 +699,7 @@ def cmd_rmi(rt: ContainerRuntime, store: Store, args):
             die(f"image used by container(s): {', '.join(using)}")
 
     def remove_image(img_id):
-        img_dir = os.path.join(store.images, img_id.replace(":", "_"))
+        img_dir = store.image_dir(img_id)
         if os.path.isdir(img_dir):
             _shutil.rmtree(img_dir)
             print(f"Deleted: {img_id}")
@@ -791,7 +709,7 @@ def cmd_rmi(rt: ContainerRuntime, store: Store, args):
         if not refs:
             die("no images to remove")
     for ref in refs:
-        ref_file = os.path.join(store.refs, ref.replace("/", "_"))
+        ref_file = store.ref_path(ref)
         if os.path.isfile(ref_file):
             with open(ref_file) as f:
                 img_id = f.read().strip()
@@ -823,11 +741,6 @@ def cmd_image(rt: ContainerRuntime, store: Store, args):
     elif sub == "rm":
         cmd_rmi(rt, store, argparse.Namespace(command="rmi", rest=rest))
     return 0
-
-
-def die(msg, code=1):
-    print(f"podwisp: {msg}", file=sys.stderr)
-    sys.exit(code)
 
 
 def print_group_help(cmd):
@@ -866,6 +779,22 @@ def no_such_container(name: str):
     sys.exit(125)
 
 
+def _for_each_name(names, fn):
+    """Podman multi-object semantics: run fn(name) for every name; a
+    missing container reports Error per name and does not stop the rest,
+    but the command exits 125 if any name failed."""
+    failed = False
+    for name in names:
+        try:
+            fn(name)
+        except NoSuchContainerError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            failed = True
+    if failed:
+        sys.exit(125)
+    return 0
+
+
 def die_usage(cmd, msg):
     """CLI errors mirror podman: usage to stderr, exit 125."""
     print(f"podwisp: {msg}", file=sys.stderr)
@@ -883,10 +812,29 @@ def cmd_start(rt: ContainerRuntime, store: Store, args):
         if a.startswith("-") and a != "--":
             die_usage("start", f"Unknown option: {a}")
         names.append(a)
-    for name in names:
+    def _start_one(name):
         rt.start(name)
         print(name)
-    return 0
+    return _for_each_name(names, _start_one)
+
+
+def _normalize_signal(cmd, sig):
+    """Accept TERM, SIGTERM or 15; return the canonical signal name."""
+    import signal as _signal
+    raw = str(sig).strip()
+    name = raw.upper()
+    if name.startswith("SIG"):
+        name = name[3:]
+    if name.isdigit():
+        try:
+            return _signal.Signals(int(name)).name.removeprefix("SIG")
+        except ValueError:
+            die_usage(cmd, f"unknown signal: {sig}")
+    try:
+        _signal.Signals["SIG" + name]
+    except KeyError:
+        die_usage(cmd, f"unknown signal: {sig}")
+    return name
 
 
 def cmd_kill(rt: ContainerRuntime, store: Store, args):
@@ -906,9 +854,11 @@ def cmd_kill(rt: ContainerRuntime, store: Store, args):
         else:
             names.append(a)
         i += 1
-    for name in names:
+    sig = _normalize_signal("kill", sig)
+
+    def _kill_one(name):
         rt.stop(name, sig)
-    return 0
+    return _for_each_name(names, _kill_one)
 
 
 def cmd_exec(rt: ContainerRuntime, store: Store, args):
@@ -1211,10 +1161,9 @@ def cmd_tag(rt: ContainerRuntime, store: Store, args):
     if len(refs) < 2:
         die_usage("tag", "tag <image> <new-ref>...")
     src = refs[0]
-    ref_file = os.path.join(store.refs, src.replace("/", "_"))
+    ref_file = store.ref_path(src)
     if os.path.isfile(ref_file):
-        with open(ref_file) as f:
-            img_id = f.read().strip()
+        img_id = store.read_ref_file(ref_file)
     else:
         hexpart = src.removeprefix("sha256:").lower()
         img_dir = os.path.join(store.images,
@@ -1226,8 +1175,7 @@ def cmd_tag(rt: ContainerRuntime, store: Store, args):
         else:
             die(f"no such image: {src}")
     for new in refs[1:]:
-        with open(os.path.join(store.refs, new.replace("/", "_")), "w") as f:
-            f.write(img_id)
+        store.write_ref(new, img_id)
     return 0
 
 
@@ -1247,14 +1195,12 @@ def cmd_restart(rt: ContainerRuntime, store: Store, args):
         else:
             names.append(a)
         i += 1
-    for name in names:
+    def _restart_one(name):
         rt.stop(name)
-        deadline = time.time() + 15
-        while rt.status(name) == "running" and time.time() < deadline:
-            time.sleep(0.2)
+        wait_until(lambda: rt.status(name) != "running", 15, 0.2)
         rt.start(name)
         print(name)
-    return 0
+    return _for_each_name(names, _restart_one)
 
 
 def cmd_port(rt: ContainerRuntime, store: Store, args):
@@ -1399,19 +1345,17 @@ def cmd_system(rt: ContainerRuntime, store: Store, args):
     rest = (args.rest or [])[1:]
     if sub == "df":
         def _du(path):
-            if not os.path.isdir(path):
-                return "0B"
-            out = subprocess.run(["du", "-sh", path], capture_output=True,
-                                 text=True).stdout.split()
-            return out[0] if out else "0B"
+            return human_size(dir_size(path)) if os.path.isdir(path) else "0B"
 
         ctrs = rt.list()
+        running_n = sum(1 for e in engine.list_containers(rt, ctrs)
+                        if e["status"] == "running")
         img_ids = {meta.get("image") for meta in ctrs.values()}
         print(f"{'TYPE':<12}{'TOTAL':<8}{'ACTIVE':<8}{'SIZE'}")
         print(f"{'Images':<12}{len(os.listdir(store.images)) if os.path.isdir(store.images) else 0:<8}"
               f"{len({i for i in img_ids if i}):<8}{_du(store.images)}")
         print(f"{'Containers':<12}{len(ctrs):<8}"
-              f"{sum(1 for n in ctrs if rt.status(n) == 'running'):<8}{_du(rt.bundles)}")
+              f"{running_n:<8}{_du(rt.bundles)}")
         print(f"{'Volumes':<12}{len(store.volume_ls()):<8}"
               f"{len(store.volume_ls()):<8}{_du(os.path.join(store.root, 'volumes'))}")
         return 0
@@ -1444,16 +1388,12 @@ def cmd_system(rt: ContainerRuntime, store: Store, args):
                         pass
         used.discard(None)
         if os.path.isdir(store.refs):
-            for fn in sorted(os.listdir(store.refs)):
+            for fn, img_id in store.list_refs().items():
                 path = os.path.join(store.refs, fn)
-                if not os.path.isfile(path):
-                    continue
-                with open(path) as f:
-                    img_id = f.read().strip()
                 if img_id in used:
                     continue
                 os.unlink(path)
-                img_dir = os.path.join(store.images, img_id.replace(":", "_"))
+                img_dir = store.image_dir(img_id)
                 if os.path.isdir(img_dir):
                     import shutil as _shutil
                     _shutil.rmtree(img_dir)
@@ -1580,14 +1520,25 @@ def cmd_logs(rt: ContainerRuntime, store: Store, args):
 
     pos = 0
     if os.path.exists(log):
-        with open(log, "r", errors="replace") as f:
-            lines = f.read().splitlines(keepends=True)
-        out = [t for t in (prepare(l) for l in lines) if t is not None]
-        if tail_n is not None:
-            out = out[-tail_n:] if tail_n > 0 else []
-        sys.stdout.write("".join(out))
-        sys.stdout.flush()
-        pos = os.path.getsize(log)
+        if tail_n is not None and since_ts is None and until_ts is None:
+            # bounded read: last N raw lines from EOF, not the whole log
+            lines = read_tail_lines(log, tail_n) if tail_n > 0 else []
+        else:
+            with open(log, "r", errors="replace") as f:
+                lines = f.read().splitlines(keepends=True)
+            if tail_n is not None and (since_ts is not None or until_ts is not None):
+                # filtered tail: keep scanning semantics simple/correct
+                lines = [t for t in (prepare(l) for l in lines)
+                         if t is not None]
+                sys.stdout.write("".join(lines[-tail_n:] if tail_n > 0 else []))
+                sys.stdout.flush()
+                pos = os.path.getsize(log)
+                lines = None
+        if lines is not None:
+            out = [t for t in (prepare(l) for l in lines) if t is not None]
+            sys.stdout.write("".join(out))
+            sys.stdout.flush()
+            pos = os.path.getsize(log)
     if not follow:
         return 0
     pending = b""
@@ -1664,12 +1615,8 @@ def _overlay_tar(rt: ContainerRuntime, store: Store, meta: dict,
     except OSError:
         pass
     net.run_in_nsd(rt.run_root, script, script + ".log")
-    import time as _t
-    deadline = _t.time() + 60
-    while _t.time() < deadline:
-        if os.path.exists(out_tar + ".done"):
-            return out_tar
-        _t.sleep(0.2)
+    if wait_until(lambda: os.path.exists(out_tar + ".done"), 60, 0.2):
+        return out_tar
     die(f"export: overlay tar timed out (see {script}.log)")
 
 
@@ -1708,29 +1655,9 @@ def _docker_config(inner: dict, diff_ids: list) -> dict:
 
 
 def _new_image(store: Store, rootfs_src: str, cfg: dict) -> str:
-    """Create an internal image from a rootfs tree + OCI config.
-
-    Mirrors lib/build.py's _commit layout (wrapped config.json, marker
-    manifest); the image id is the sha256 of the config JSON, matching what
-    podman/docker derive on load."""
-    import hashlib
-    import shutil
-    body = json.dumps(cfg, sort_keys=True).encode()
-    img_id = "sha256:" + hashlib.sha256(body).hexdigest()
-    img_dir = store.image_dir(img_id)
-    if os.path.isdir(os.path.join(img_dir, "rootfs")):
-        return img_id
-    tmp = img_dir + ".tmp"
-    shutil.rmtree(tmp, ignore_errors=True)
-    os.makedirs(tmp, exist_ok=True)
-    shutil.copytree(rootfs_src, os.path.join(tmp, "rootfs"),
-                    symlinks=True, dirs_exist_ok=True)
-    with open(os.path.join(tmp, "config.json"), "w") as f:
-        json.dump({"config": cfg}, f)
-    with open(os.path.join(tmp, "manifest.json"), "w") as f:
-        json.dump({"podwispBuilt": True}, f)
-    os.replace(tmp, img_dir)
-    return img_id
+    """Create an internal image from a rootfs tree + OCI config (shared
+    Store.create_image; id = sha256 of the config JSON)."""
+    return store.create_image(rootfs_src, cfg)
 
 
 def cmd_save(rt: ContainerRuntime, store: Store, args):
@@ -1815,41 +1742,14 @@ def cmd_load(rt: ContainerRuntime, store: Store, args):
                 lf = tf.extractfile(layer)
                 if lf is None:
                     die(f"load: layer {layer} missing in archive")
-                store._apply_tar(lf.read(), rootfs)
+                store._apply_tar_stream(lf, rootfs)
             img_id = _new_image(store, rootfs, cfg_inner)
             shutil.rmtree(rootfs, ignore_errors=True)
             tags = entry.get("RepoTags") or []
             for tag in tags:
-                with open(os.path.join(store.refs,
-                                       tag.replace("/", "_")), "w") as f:
-                    f.write(img_id)
+                store.write_ref(tag, img_id)
             loaded.extend(tags or [img_id])
     print("Loaded image(s): " + ", ".join(loaded))
-    return 0
-
-
-def cmd_export(rt: ContainerRuntime, store: Store, args):
-    """podman export: write a container's rootfs as a tarball."""
-    import tarfile
-    out, ctr = None, None
-    rest = args.rest or []
-    i = 0
-    while i < len(rest):
-        a = rest[i]
-        if a in ("-o", "--output"):
-            i += 1
-            out = rest[i]
-        elif a.startswith("--output="):
-            out = a.split("=", 1)[1]
-        elif not a.startswith("-") and ctr is None:
-            ctr = a
-        i += 1
-    if not out or not ctr:
-        die_usage("export", "export -o <file> <container>")
-    meta = rt.get(ctr)
-    if not meta:
-        no_such_container(ctr)
-    _overlay_tar(rt, store, meta, os.path.join(rt.bundles, ctr), out)
     return 0
 
 
@@ -1873,9 +1773,11 @@ def cmd_import(rt: ContainerRuntime, store: Store, args):
         i += 1
     if not src:
         die_usage("import", "import <tarball> [<ref>]")
+    _h = hashlib.sha256()
     with open(src, "rb") as f:
-        raw = f.read()
-    layer_hex = hashlib.sha256(raw).hexdigest()
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            _h.update(chunk)
+    layer_hex = _h.hexdigest()
     # Flat OCI config: Env lives at the top level (the store wraps it in
     # {"config": ...} at write time)
     cfg = {"architecture": "amd64", "os": "linux",
@@ -1885,12 +1787,12 @@ def cmd_import(rt: ContainerRuntime, store: Store, args):
            "history": [{"created": "1970-01-01T00:00:00Z",
                         "created_by": "podwisp import"}]}
     rootfs = tempfile.mkdtemp(prefix="podwisp-import-")
-    store._apply_tar(raw, rootfs)
+    with open(src, "rb") as f:
+        store._apply_tar_stream(f, rootfs)
     img_id = _new_image(store, rootfs, cfg)
     shutil.rmtree(rootfs, ignore_errors=True)
     if ref:
-        with open(os.path.join(store.refs, ref.replace("/", "_")), "w") as f:
-            f.write(img_id)
+        store.write_ref(ref, img_id)
     print(img_id)
     return 0
 
@@ -1923,11 +1825,11 @@ def cmd_commit(rt: ContainerRuntime, store: Store, args):
     bundle = os.path.join(rt.bundles, ctr)
     tmp_tar = os.path.join(bundle, "commit-layer.tar")
     _overlay_tar(rt, store, meta, bundle, tmp_tar)
+    _h = hashlib.sha256()
     with open(tmp_tar, "rb") as f:
-        raw = f.read()
-    os.unlink(tmp_tar)
-    os.unlink(tmp_tar + ".done")
-    layer_hex = hashlib.sha256(raw).hexdigest()
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            _h.update(chunk)
+    layer_hex = _h.hexdigest()
     inner = {}
     if meta.get("image"):
         try:
@@ -1938,12 +1840,14 @@ def cmd_commit(rt: ContainerRuntime, store: Store, args):
     import shutil
     import tempfile
     rootfs = tempfile.mkdtemp(prefix="podwisp-commit-")
-    store._apply_tar(raw, rootfs)
+    with open(tmp_tar, "rb") as f:
+        store._apply_tar_stream(f, rootfs)
+    os.unlink(tmp_tar)
+    os.unlink(tmp_tar + ".done")
     img_id = _new_image(store, rootfs, cfg)
     shutil.rmtree(rootfs, ignore_errors=True)
     if ref:
-        with open(os.path.join(store.refs, ref.replace("/", "_")), "w") as f:
-            f.write(img_id)
+        store.write_ref(ref, img_id)
         print(f"Successfully tagged {ref}")
     print(img_id)
     return 0
@@ -2246,13 +2150,35 @@ def print_command_help(cmd: str):
     print(f"\n{COMMAND_HELP[cmd]}")
 
 
-def resolve_host(args) -> str:
-    """Client socket resolution order: -H/--host > PODWISP_SOCKET > local."""
-    if args.command in ("-H", "--host") and args.rest:
-        return args.rest[0]
-    if args.command.startswith("--host="):
-        return args.command.split("=", 1)[1]
-    return os.environ.get("PODWISP_SOCKET", "")
+class _Lazy:
+    """Construct the real object on first attribute access. Commands that
+    never touch the runtime (version/pull/images/help) then skip the
+    overlay probe subprocess entirely. Attributes set before realization
+    are replayed onto the real object."""
+
+    def __init__(self, factory):
+        object.__setattr__(self, "_factory", factory)
+        object.__setattr__(self, "_real", None)
+        object.__setattr__(self, "_pending", {})
+
+    def _obj(self):
+        if self._real is None:
+            real = self._factory()
+            for k, v in self._pending.items():
+                setattr(real, k, v)
+            object.__setattr__(self, "_real", real)
+        return self._real
+
+    def __getattr__(self, name):
+        return getattr(self._obj(), name)
+
+    def __setattr__(self, name, value):
+        if name in ("_factory", "_real", "_pending"):
+            object.__setattr__(self, name, value)
+        elif self._real is None:
+            self._pending[name] = value
+        else:
+            setattr(self._real, name, value)
 
 
 def remote_request(socket_path: str, argv: list):
@@ -2283,11 +2209,17 @@ def remote_request(socket_path: str, argv: list):
         conn.close()
 
 
-def run_handler(args) -> int:
-    """Command dispatch entry (also reused by serve's /podwisp/cli remote exec)."""
+def run_handler(args, runtime=None, store=None) -> int:
+    """Command dispatch entry (also reused by serve's /podwisp/cli remote
+    exec; serve passes its already-constructed runtime/store so remote
+    calls skip config reload + object construction)."""
     cfg = load_config()
-    store = Store(cfg["store_root"])
-    rt = ContainerRuntime(cfg["runtime"], cfg["run_root"], store)
+    if store is None:
+        store = _Lazy(lambda: Store(cfg["store_root"]))
+    if runtime is None:
+        runtime = _Lazy(lambda: ContainerRuntime(cfg["runtime"], cfg["run_root"],
+                                                 store._obj()))
+    rt = runtime
     rt.capture_output = CAPTURE
 
     if args.command == "serve":
@@ -2301,6 +2233,9 @@ def run_handler(args) -> int:
         die(f"unknown command: {args.command} (see docs/contract.md)")
     try:
         return handler(rt, store, args)
+    except NoSuchContainerError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 125
     except (RuntimeError_, RegistryError, NetworkError) as e:
         die(str(e))
 

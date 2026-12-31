@@ -1,0 +1,379 @@
+"""Regression tests for the architecture refactor: shared state/engine,
+streaming unpack, tail reads, probe cache, and duplicate-definition guards."""
+
+import ast
+import gzip
+import hashlib
+import io
+import json
+import os
+import tarfile
+import tempfile
+import unittest
+from unittest import mock
+
+import podwisp
+from lib import engine
+from lib.runtime import ContainerRuntime
+from lib.state import ContainerState
+from lib.store import Store
+from lib.util import dir_size, human_size, read_tail_lines
+
+
+def _fake_runtime(tmp):
+    """ContainerRuntime without __init__ (no crun / overlay probe)."""
+    rt = ContainerRuntime.__new__(ContainerRuntime)
+    rt.run_root = tmp
+    rt.bundles = os.path.join(tmp, "bundles")
+    rt.state = ContainerState(tmp)
+    os.makedirs(rt.bundles, exist_ok=True)
+    return rt
+
+
+class TestNoDuplicateDefs(unittest.TestCase):
+    def test_podwisp_top_level_unique(self):
+        tree = ast.parse(open("podwisp.py").read())
+        names = [n.name for n in tree.body if isinstance(n, ast.FunctionDef)]
+        self.assertEqual(len(names), len(set(names)),
+                         [n for n in names if names.count(n) > 1])
+
+    def test_serve_methods_unique(self):
+        tree = ast.parse(open("podwisp_serve.py").read())
+        for cls in ast.walk(tree):
+            if isinstance(cls, ast.ClassDef):
+                names = [n.name for n in cls.body
+                         if isinstance(n, ast.FunctionDef)]
+                self.assertEqual(len(names), len(set(names)))
+
+
+class TestRuntimeStateBugs(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.rt = _fake_runtime(self.tmp)
+        meta = {"name": "web", "image": "sha256:abc", "network": "host",
+                "status": "created", "aliases": []}
+        self.rt.state.put("web", meta)
+        os.makedirs(os.path.join(self.rt.bundles, "web"), exist_ok=True)
+        with open(self.rt._meta_path("web"), "w") as f:
+            json.dump(meta, f)
+        self.rt.status = lambda name: "created"  # never running
+
+    def test_set_network_persists(self):
+        self.rt.refresh_dns_all = lambda netname=None: None
+        self.rt.set_network("web", "demo")
+        self.assertEqual(self.rt.state.load()["web"]["network"], "demo")
+        with open(self.rt._meta_path("web")) as f:
+            self.assertEqual(json.load(f)["network"], "demo")
+
+    def test_rename_persists_and_moves_bundle(self):
+        self.rt.rename("web", "api")
+        ctrs = self.rt.state.load()
+        self.assertNotIn("web", ctrs)
+        self.assertEqual(ctrs["api"]["name"], "api")
+        self.assertTrue(os.path.isdir(os.path.join(self.rt.bundles, "api")))
+        with open(self.rt._meta_path("api")) as f:
+            self.assertEqual(json.load(f)["name"], "api")
+
+    def test_rename_conflict(self):
+        self.rt.state.put("api", {"name": "api", "status": "created"})
+        with self.assertRaises(Exception):
+            self.rt.rename("web", "api")
+
+
+class TestUtil(unittest.TestCase):
+    def test_read_tail_lines(self):
+        with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            path = f.name
+            f.write("".join(f"line{i}\n" for i in range(100)))
+            f.write("partial-no-newline")
+        self.addCleanup(os.unlink, path)
+        self.assertEqual(read_tail_lines(path, 3), ["line98\n", "line99\n", "partial-no-newline"])
+        self.assertEqual(read_tail_lines(path, 0), [])
+        self.assertEqual(read_tail_lines(path, 1), ["partial-no-newline"])
+
+    def test_dir_size_and_human(self):
+        tmp = tempfile.mkdtemp()
+        with open(os.path.join(tmp, "a"), "wb") as f:
+            f.write(b"x" * 2048)
+        self.assertEqual(dir_size(tmp), 2048)
+        self.assertEqual(human_size(2048), "2.0K")
+        self.assertEqual(human_size(512), "512")
+
+
+class TestStoreShared(unittest.TestCase):
+    def test_ref_roundtrip_and_create_image(self):
+        tmp = tempfile.mkdtemp()
+        store = Store(tmp)
+        src = os.path.join(tmp, "src")
+        os.makedirs(os.path.join(src, "etc"))
+        with open(os.path.join(src, "etc", "conf"), "w") as f:
+            f.write("hi")
+        img_id = store.create_image(src, {"Env": ["A=1"]})
+        self.assertTrue(img_id.startswith("sha256:"))
+        self.assertEqual(store.create_image(src, {"Env": ["A=1"]}), img_id)  # idempotent
+        store.write_ref("myimg:latest", img_id)
+        self.assertEqual(store.list_refs(), {"myimg:latest": img_id})
+        self.assertEqual(store.ref_path("a/b:1"),
+                         os.path.join(store.refs, "a_b:1"))
+
+    def test_streaming_unpack_whiteout(self):
+        tmp = tempfile.mkdtemp()
+        store = Store(tmp)
+        rootfs = os.path.join(tmp, "rootfs")
+        os.makedirs(rootfs)
+        # layer 1: a.txt + dir/b.txt ; layer 2: whiteout a.txt, new c.txt
+        def tar_bytes(files):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w") as tf:
+                for name, data in files:
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    tf.addfile(info, io.BytesIO(data))
+            return buf.getvalue()
+
+        raw1 = tar_bytes([("a.txt", b"one"), ("dir/b.txt", b"two")])
+        store._apply_tar_stream(io.BytesIO(raw1), rootfs)
+        raw2 = tar_bytes([(".wh.a.txt", b""), ("c.txt", b"three")])
+        gz = io.BytesIO(gzip.compress(raw2))
+        store._apply_tar_stream(gzip.GzipFile(fileobj=gz), rootfs)
+        self.assertFalse(os.path.exists(os.path.join(rootfs, "a.txt")))
+        with open(os.path.join(rootfs, "c.txt"), "rb") as f:
+            self.assertEqual(f.read(), b"three")
+        with open(os.path.join(rootfs, "dir/b.txt"), "rb") as f:
+            self.assertEqual(f.read(), b"two")
+
+
+class TestEngine(unittest.TestCase):
+    def test_list_containers_status_once(self):
+        calls = []
+
+        class FakeRT:
+            def list(self):
+                return {"a": {"status": "running"}, "b": {"status": "created"}}
+            def status(self, n):
+                calls.append(n)
+                return "running"
+
+        rows = engine.list_containers(FakeRT())
+        self.assertEqual(calls, ["a"])  # created container not probed
+        self.assertEqual(rows[0]["id"], engine.container_id("a"))
+        self.assertEqual(len(rows[0]["id"]), 64)
+
+    def test_inspect_container_single_state_call(self):
+        class FakeRT:
+            def get(self, n):
+                return {"name": "web", "image": "sha256:x", "status": "running",
+                        "image_ref": "alpine", "ports": ["80:80"],
+                        "mounts": [], "labels": {}, "command": ["sleep"],
+                        "created_at": 1700000000, "network": "host", "cwd": "/"}
+            def state_info(self, n):
+                return {"status": "running", "pid": 42}
+
+        class FakeStore:
+            def image_config(self, _):
+                return {"config": {"config": {"Env": []}}}
+
+        obj = engine.inspect_container(FakeRT(), FakeStore(), "web")
+        self.assertEqual(obj["Id"], engine.container_id("web"))
+        self.assertEqual(obj["State"]["Pid"], 42)
+        self.assertTrue(obj["State"]["Running"])
+
+
+class TestProbeCacheAndLazy(unittest.TestCase):
+    def test_probe_cached_across_instances(self):
+        tmp = tempfile.mkdtemp()
+        with mock.patch.object(ContainerRuntime, "_probe_overlay",
+                               return_value=True) as probe:
+            ContainerRuntime("crun", tmp, None)
+            ContainerRuntime("crun", tmp, None)
+        self.assertEqual(probe.call_count, 1)
+
+    def test_lazy_defers_and_applies_pending_attrs(self):
+        calls = []
+        lazy = podwisp._Lazy(lambda: calls.append(1) or
+                             type("O", (), {"x": 1})())
+        lazy.capture_output = True
+        self.assertEqual(calls, [])
+        self.assertEqual(lazy.x, 1)
+        self.assertEqual(calls, [1])
+        self.assertTrue(lazy.capture_output)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class TestMissingContainerExitCodes(unittest.TestCase):
+    """podman alignment: stop/kill/rm/start/restart/wait on a missing
+    container -> 'Error: no container with name or ID "X" found', 125."""
+
+    class FakeRT:
+        def __init__(self, existing=("web", "db")):
+            self.existing = set(existing)
+            self.stopped = []
+            self.deleted = []
+            self.started = []
+
+        def require(self, name):
+            if name not in self.existing:
+                from lib.runtime import NoSuchContainerError
+                raise NoSuchContainerError(name)
+            return name, {"name": name, "status": "running"}
+
+        def stop(self, name, sig="TERM", timeout=None):
+            self.require(name)
+            self.stopped.append((name, sig, timeout))
+
+        def delete(self, name):
+            self.require(name)
+            self.deleted.append(name)
+
+        def start(self, name):
+            self.require(name)
+            self.started.append(name)
+
+        def status(self, name):
+            return "stopped"
+
+    def _run(self, fn, rt, rest):
+        import argparse as _ap
+        import contextlib
+        import io
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = fn(rt, None, _ap.Namespace(command="x", rest=rest))
+                code = 0 if rc is None else rc
+            except SystemExit as e:
+                code = e.code if isinstance(e.code, int) else 1
+        return code, out.getvalue(), err.getvalue()
+
+    def test_stop_missing_125(self):
+        code, out, err = self._run(podwisp.cmd_stop, self.FakeRT(), ["ghost"])
+        self.assertEqual(code, 125)
+        self.assertIn('Error: no container with name or ID "ghost" found: '
+                      'no such container', err)
+        self.assertEqual(out, "")
+
+    def test_stop_existing_still_ok(self):
+        rt = self.FakeRT()
+        code, out, err = self._run(podwisp.cmd_stop, rt, ["web"])
+        self.assertEqual((code, out), (0, "web\n"))
+        self.assertEqual(rt.stopped, [("web", "TERM", None)])
+
+    def test_stop_multi_continues_and_125(self):
+        rt = self.FakeRT()
+        code, out, err = self._run(podwisp.cmd_stop, rt,
+                                   ["web", "ghost", "db"])
+        self.assertEqual(code, 125)
+        self.assertEqual([n for n, _, _ in rt.stopped], ["web", "db"])
+        self.assertIn('"ghost"', err)
+        self.assertEqual(out, "web\ndb\n")
+
+    def test_kill_missing_and_signal_forms(self):
+        rt = self.FakeRT()
+        code, _, err = self._run(podwisp.cmd_kill, rt, ["ghost"])
+        self.assertEqual(code, 125)
+        code, _, _ = self._run(podwisp.cmd_kill, rt,
+                               ["-s", "SIGKILL", "web"])
+        self.assertEqual(code, 0)
+        self.assertEqual(rt.stopped[-1], ("web", "KILL", None))
+        code, _, err = self._run(podwisp.cmd_kill, rt,
+                                 ["-s", "BOGUS", "web"])
+        self.assertEqual(code, 125)
+        self.assertIn("unknown signal", err)
+
+    def test_rm_missing_125_even_forced(self):
+        rt = self.FakeRT()
+        for rest in (["ghost"], ["-f", "ghost"]):
+            code, _, err = self._run(podwisp.cmd_rm, rt, rest)
+            self.assertEqual(code, 125, rest)
+            self.assertIn("no such container", err)
+        code, _, _ = self._run(podwisp.cmd_rm, rt, ["-f", "web"])
+        self.assertEqual(code, 0)
+        self.assertEqual(rt.deleted, ["web"])
+
+    def test_start_wait_restart_missing_125(self):
+        rt = self.FakeRT()
+        for fn, rest in ((podwisp.cmd_start, ["ghost"]),
+                         (podwisp.cmd_wait, ["ghost"]),
+                         (podwisp.cmd_restart, ["ghost"])):
+            code, _, err = self._run(fn, rt, rest)
+            self.assertEqual(code, 125, fn.__name__)
+            self.assertIn("no such container", err)
+
+    def test_stop_timeout_parsed(self):
+        rt = self.FakeRT()
+        code, _, _ = self._run(podwisp.cmd_stop, rt, ["-t", "3", "web"])
+        self.assertEqual(code, 0)
+        self.assertEqual(rt.stopped, [("web", "TERM", 3)])
+
+    def test_run_handler_maps_missing_to_125(self):
+        import argparse as _ap
+        import contextlib
+        import io
+        from lib.runtime import NoSuchContainerError
+
+        def boom(rt, store, args):
+            raise NoSuchContainerError("ghost")
+
+        err = io.StringIO()
+        with mock.patch.dict(podwisp.COMMANDS, {"stop": boom}):
+            with contextlib.redirect_stderr(err):
+                rc = podwisp.run_handler(
+                    _ap.Namespace(command="stop", rest=["ghost"]))
+        self.assertEqual(rc, 125)
+        self.assertIn('Error: no container with name or ID "ghost"', err.getvalue())
+
+    def test_runtime_stop_delete_missing_raise(self):
+        tmp = tempfile.mkdtemp()
+        rt = _fake_runtime(tmp)
+        from lib.runtime import NoSuchContainerError
+        with self.assertRaises(NoSuchContainerError):
+            rt.stop("ghost")
+        refreshed = []
+        rt.refresh_dns_all = lambda *a, **k: refreshed.append(1)
+        with self.assertRaises(NoSuchContainerError):
+            rt.delete("ghost")
+        self.assertEqual(refreshed, [])  # no DNS sweep for a no-op delete
+
+    def test_serve_lifecycle_404_for_missing(self):
+        import contextlib
+        import types
+        import podwisp_serve
+
+        class FakeRT:
+            def start(self, n):
+                from lib.runtime import NoSuchContainerError
+                raise NoSuchContainerError(n)
+
+        rec = []
+        fake = types.SimpleNamespace(
+            runtime=FakeRT(),
+            runtime_lock=lambda: contextlib.nullcontext(),
+            _json=lambda code, data: rec.append((code, data)),
+            _no_content=lambda: rec.append((204, None)))
+        podwisp_serve.ApiHandler._container_lifecycle(fake, "ghost", "start")
+        self.assertEqual(rec[0][0], 404)
+        self.assertIn('"ghost"', rec[0][1]["message"])
+
+
+class TestMissingContainerSubprocess(unittest.TestCase):
+    def _cli(self, *argv):
+        import subprocess
+        import sys
+        env = dict(os.environ)
+        env["HOME"] = tempfile.mkdtemp()
+        env["XDG_RUNTIME_DIR"] = tempfile.mkdtemp()
+        return subprocess.run([sys.executable, "podwisp.py", *argv],
+                              capture_output=True, text=True, env=env,
+                              timeout=60)
+
+    def test_stop_kill_rm_ghost_125(self):
+        for cmd in (("stop", "ghost"), ("kill", "ghost"), ("rm", "ghost"),
+                    ("rm", "-f", "ghost"), ("wait", "ghost")):
+            r = self._cli(*cmd)
+            self.assertEqual(r.returncode, 125, (cmd, r.stdout, r.stderr))
+            self.assertIn('Error: no container with name or ID "ghost" '
+                          'found: no such container', r.stderr)
+            self.assertEqual(r.stdout, "")

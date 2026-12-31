@@ -363,14 +363,20 @@ def refresh_aardvark(run_root: str, netname: str, entries, port: int = 53,
         # Grace liveness confirmation: when aardvark's child fails, the main
         # process exits ~2s later and leaves a zombie whose
         # /proc/<pid>/ns/net makes container setns fail with EPERM; trust
-        # the pid only if it survives the grace re-check
-        time.sleep(2.5)
-        try:
-            fd = os.open(f"/proc/{pid}/ns/net", os.O_RDONLY)
-            os.close(fd)
-            os.kill(pid, 0)
-        except OSError:
-            pid = None
+        # the pid only if it survives the grace period — poll so a dead or
+        # zombie pid fails fast instead of always sleeping the full grace
+        grace_deadline = time.monotonic() + 2.5
+        while time.monotonic() < grace_deadline:
+            try:
+                with open(f"/proc/{pid}/stat") as f:
+                    if f.read().rsplit(") ", 1)[-1].split(" ", 1)[0] == "Z":
+                        pid = None
+                        break
+                os.kill(pid, 0)
+            except (OSError, ValueError, IndexError):
+                pid = None
+                break
+            time.sleep(0.1)
     if pid:
         return {"netns": f"/proc/{pid}/ns/net", "pid": pid, "impl": "aardvark"}
     raise NetworkError(

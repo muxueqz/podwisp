@@ -17,15 +17,18 @@ import os
 import re
 import socket
 import sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-class UnixHTTPServer(HTTPServer):
+class UnixHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
     """AF_UNIX HTTP server, not shipped with http.server."""
     address_family = socket.AF_UNIX
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from lib.runtime import ContainerRuntime, RuntimeError_  # noqa: E402
+from lib import engine  # noqa: E402
+from lib.runtime import ContainerRuntime, NoSuchContainerError, RuntimeError_  # noqa: E402
 from lib.store import RegistryError, Store  # noqa: E402
 
 API_VERSION = "1.41"
@@ -38,6 +41,11 @@ def _strip_version(path: str) -> str:
 class ApiHandler(BaseHTTPRequestHandler):
     runtime = None   # injected by serve()
     store = None
+    _lock = threading.Lock()  # serializes mutating routes + /podwisp/cli
+
+    @classmethod
+    def runtime_lock(cls):
+        return cls._lock
 
     # ---------- Basics ----------
 
@@ -67,19 +75,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             "Os": "linux", "Arch": "amd64",
         })
 
-    def _container_lifecycle(self, name, action):
-        try:
-            if action == "start":
-                self.runtime.start(name)
-            elif action == "stop":
-                self.runtime.stop(name, "TERM")
-            elif action == "kill":
-                self.runtime.stop(name, "KILL")
-            self._no_content()
-        except RuntimeError_ as e:
-            self._json(500, {"message": str(e)})
-
     def _cli_route(self):
+        with self.runtime_lock():
+            self._cli_route_inner()
+
+    def _cli_route_inner(self):
         """Generic CLI remote-exec endpoint: {argv:[...]} -> {rc, stdout, stderr}.
 
         Reuses podwisp.py's command dispatch, redirecting stdout/stderr and
@@ -103,7 +103,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             podwisp.CAPTURE = True  # runtime.exec captures child output
             ns = argparse.Namespace(version=False,
                                     command=argv[0], rest=argv[1:])
-            rc = podwisp.run_handler(ns)
+            rc = podwisp.run_handler(ns, runtime=self.runtime, store=self.store)
         except SystemExit as e:
             rc = e.code if isinstance(e.code, int) else 0
         except Exception as e:
@@ -144,56 +144,53 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def _containers_list(self):
         out = []
-        for name, meta in self.runtime.list().items():
-            status = self.runtime.status(name) if meta["status"] == "running" \
-                else meta["status"]
+        for e in engine.list_containers(self.runtime):
+            meta = e["meta"]
             out.append({
-                "Id": name, "Names": [f"/{name}"],
-                "Image": meta.get("image_ref") or meta["image"],
-                "State": status, "Status": status,
+                "Id": e["id"], "Names": [f"/{e['name']}"],
+                "Image": meta.get("image_ref") or meta.get("image"),
+                "State": e["status"], "Status": e["status"],
+                "Created": int(meta.get("created_at") or 0),
+                "Labels": meta.get("labels") or {},
             })
         self._json(200, out)
 
     def _container_inspect(self, name):
-        meta = self.runtime.get(name)
-        if not meta:
+        obj = engine.inspect_container(self.runtime, self.store, name)
+        if obj is None:
             self._json(404, {"message": f"no such container: {name}"})
             return
-        status = self.runtime.status(name)
-        self._json(200, {
-            "Id": name, "Name": f"/{name}",
-            "State": {"Status": status, "Running": status == "running"},
-            "Image": meta.get("image_ref"),
-            "Config": {"Image": meta.get("image_ref")},
-        })
+        self._json(200, obj)
 
     def _container_lifecycle(self, name, action):
-        try:
-            if action == "start":
-                self.runtime.start(name)
-            elif action == "stop":
-                self.runtime.stop(name, "TERM")
-            elif action == "kill":
-                self.runtime.stop(name, "KILL")
-            self._no_content()
-        except RuntimeError_ as e:
-            self._json(500, {"message": str(e)})
+        with self.runtime_lock():
+            try:
+                if action == "start":
+                    self.runtime.start(name)
+                elif action == "stop":
+                    self.runtime.stop(name, "TERM")
+                elif action == "kill":
+                    self.runtime.stop(name, "KILL")
+                self._no_content()
+            except NoSuchContainerError as e:
+                self._json(404, {"message": str(e)})
+            except RuntimeError_ as e:
+                self._json(500, {"message": str(e)})
 
     def _container_rm(self, name):
-        try:
-            self.runtime.stop(name, "TERM")
-            self.runtime.delete(name)
-            self._no_content()
-        except RuntimeError_ as e:
-            self._json(500, {"message": str(e)})
+        with self.runtime_lock():
+            try:
+                self.runtime.stop(name, "TERM")
+                self.runtime.delete(name)
+                self._no_content()
+            except NoSuchContainerError as e:
+                self._json(404, {"message": str(e)})
+            except RuntimeError_ as e:
+                self._json(500, {"message": str(e)})
 
     def _images_list(self):
-        out = []
-        refs_dir = self.store.refs
-        for fn in sorted(os.listdir(refs_dir)):
-            with open(os.path.join(refs_dir, fn)) as f:
-                img_id = f.read().strip()
-            out.append({"RepoTags": [fn.replace("_", "/")], "Id": img_id})
+        out = [{"RepoTags": [fn.replace("_", "/")], "Id": img_id}
+               for fn, img_id in self.store.list_refs().items()]
         self._json(200, out)
 
 

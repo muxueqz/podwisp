@@ -17,6 +17,8 @@ import sys
 import urllib.error
 import urllib.request
 
+from lib.util import atomic_write_bytes, copy_tree_fast
+
 # Python 3.14+ stdlib ships zstd; older versions fall back to the optional package
 try:
     from compression import zstd as _zstd  # noqa: N811
@@ -136,7 +138,8 @@ class Store:
         digest = "sha256:" + hashlib.sha256(data).hexdigest()
         path = self.blob_path(digest)
         if not os.path.exists(path):
-            tmp = path + ".tmp." + str(os.getpid())
+            import uuid
+            tmp = path + ".tmp." + uuid.uuid4().hex
             with open(tmp, "wb") as f:
                 f.write(data)
             os.replace(tmp, path)
@@ -232,12 +235,51 @@ class Store:
             time.sleep(1 + attempt)
         raise RegistryError(f"fetch blob {digest}: all hosts failed ({last_err})")
 
+    def _fetch_blob_to_path(self, ref: Reference, digest: str, headers, dest: str):
+        """Stream a blob to dest.tmp.<uuid> while hashing; os.replace on
+        verified digest. Bounded memory regardless of layer size."""
+        import time
+        import uuid
+        h = dict(headers)
+        h["Accept"] = ACCEPT
+        _, expect_hex = digest.split(":", 1)
+        last_err = None
+        for attempt in range(3):
+            last_err = None
+            tmp = dest + ".tmp." + uuid.uuid4().hex
+            try:
+                sha = hashlib.sha256()
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                for base in self._candidate_hosts(ref):
+                    url = f"{base}/v2/{ref.repo_api}/blobs/{digest}"
+                    with _http(url, h) as r, open(tmp, "wb") as f:
+                        while True:
+                            chunk = r.read(1 << 20)
+                            if not chunk:
+                                break
+                            sha.update(chunk)
+                            f.write(chunk)
+                    if sha.hexdigest() != expect_hex:
+                        raise RegistryError(f"digest mismatch for {digest}")
+                    os.replace(tmp, dest)
+                    return
+            except (OSError, http.client.HTTPException, RegistryError) as e:
+                last_err = e
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                if isinstance(e, RegistryError) and "digest mismatch" in str(e):
+                    pass  # retry the transfer below
+            time.sleep(1 + attempt)
+        raise RegistryError(f"fetch blob {digest}: all hosts failed ({last_err})")
+
     def pull(self, ref_str: str) -> str:
         """Pull an image and return its image_id (config digest).
         Skips the download when already present."""
         ref = Reference(ref_str)
         # Reuse an existing ref record when the image is present
-        ref_file = os.path.join(self.refs, ref.original.replace("/", "_"))
+        ref_file = self.ref_path(ref.original)
         if ref.digest is None and os.path.exists(ref_file):
             with open(ref_file) as f:
                 img_id = f.read().strip()
@@ -269,8 +311,7 @@ class Store:
             digest = layer["digest"]
             path = self.blob_path(digest)
             if not os.path.exists(path):
-                data = self._fetch_blob(ref, digest, headers)
-                self._save_blob(data)
+                self._fetch_blob_to_path(ref, digest, headers, path)
 
         img_dir = os.path.join(self.images, img_id.replace(":", "_"))
         if not os.path.isdir(os.path.join(img_dir, "rootfs")):
@@ -283,8 +324,7 @@ class Store:
             os.makedirs(rootfs)
             self._unpack_layers(manifest, ref, headers, rootfs)
 
-        with open(ref_file, "w") as f:
-            f.write(img_id)
+        atomic_write_bytes(ref_file, img_id.encode())
         return img_id
 
     # ---------- Unpack (whiteout handling) ----------
@@ -308,45 +348,63 @@ class Store:
             media = layer.get("mediaType", "")
             path = self.blob_path(digest)
             with open(path, "rb") as f:
-                data = f.read()
-            raw = self._decompress(data, media)
-            self._apply_tar(raw, rootfs)
+                stream = self._decompress_stream(f, media)
+                try:
+                    self._apply_tar_stream(stream, rootfs)
+                finally:
+                    close = getattr(stream, "close", None)
+                    if close:
+                        close()
 
     @staticmethod
-    def _apply_tar(raw: bytes, rootfs: str):
-        """Apply a tar layer per OCI conventions: .wh. whiteouts become
-        deletions/clearing."""
-        import io
+    def _decompress_stream(fileobj, media_type: str):
+        """Incremental decompression stream (gzip/zstd/none) — the tar
+        reader pulls from it, so a whole decompressed layer is never
+        materialised in memory."""
+        if media_type.endswith("gzip"):
+            return gzip.GzipFile(fileobj=fileobj)
+        if media_type.endswith("zstd"):
+            if _zstd is not None:
+                return _zstd.ZstdFile(fileobj)
+            import subprocess
+            proc = subprocess.Popen(["zstd", "-d", "--stdout", "-q"],
+                                    stdin=fileobj, stdout=subprocess.PIPE)
+            return proc.stdout
+        return fileobj
+
+    def _apply_tar_stream(self, stream, rootfs: str):
+        """Streaming variant of _apply_tar (r|* mode): same whiteout and
+        path-safety rules, sequential extraction."""
         import tarfile
-        with tarfile.open(fileobj=io.BytesIO(raw)) as tf:
-            for m in tf.getmembers():
+        root_real = os.path.realpath(rootfs)
+        with tarfile.open(fileobj=stream, mode="r|*") as tf:
+            for m in tf:
                 name = m.name
                 base = os.path.basename(name)
                 dirname = os.path.dirname(name)
                 if base == ".wh..wh..opq":
-                    # Opaque directory: clear the target directory
                     target = os.path.join(rootfs, dirname)
                     if os.path.isdir(target):
                         for entry in os.listdir(target):
-                            shutil.rmtree(os.path.join(target, entry), ignore_errors=True)
-                            if os.path.isfile(os.path.join(target, entry)):
-                                os.remove(os.path.join(target, entry))
+                            p = os.path.join(target, entry)
+                            if os.path.isdir(p) and not os.path.islink(p):
+                                shutil.rmtree(p, ignore_errors=True)
+                            elif os.path.lexists(p):
+                                os.remove(p)
                     continue
                 if base.startswith(".wh."):
                     target = os.path.join(rootfs, dirname, base[4:])
-                    if os.path.isdir(target):
+                    if os.path.isdir(target) and not os.path.islink(target):
                         shutil.rmtree(target, ignore_errors=True)
-                    elif os.path.exists(target):
+                    elif os.path.lexists(target):
                         os.remove(target)
                     continue
-                # Path safety
                 dest = os.path.realpath(os.path.join(rootfs, name))
-                if not dest.startswith(os.path.realpath(rootfs) + os.sep):
+                if dest != root_real and not dest.startswith(root_real + os.sep):
                     continue
                 try:
-                    # filter='tar': absolute-path symlinks are legal in OCI
-                    # layers (resolved within the container root); path
-                    # escapes are already guarded by the realpath check above
+                    # tarfile in stream mode needs the member extracted
+                    # while iterating; filter='tar' as in _apply_tar
                     tf.extract(m, rootfs, filter='tar')
                 except (OSError, KeyError) as e:
                     print(f"podwisp: layer extract skip {name}: {e}", file=sys.stderr)
@@ -360,10 +418,58 @@ class Store:
         with open(os.path.join(self.image_dir(image_id), "config.json")) as f:
             return json.load(f)
 
+    def ref_path(self, ref_str: str) -> str:
+        """Canonical ref-file path (single definition of the '/'->'_' rule)."""
+        return os.path.join(self.refs, ref_str.replace("/", "_"))
+
+    def write_ref(self, ref_str: str, img_id: str):
+        atomic_write_bytes(self.ref_path(ref_str), img_id.encode())
+
+    def read_ref_file(self, path: str) -> str:
+        with open(path) as f:
+            return f.read().strip()
+
+    def list_refs(self) -> dict:
+        """{ref_filename: image_id} for every ref file."""
+        out = {}
+        if os.path.isdir(self.refs):
+            for fn in sorted(os.listdir(self.refs)):
+                path = os.path.join(self.refs, fn)
+                if os.path.isfile(path):
+                    out[fn] = self.read_ref_file(path)
+        return out
+
+    def create_image(self, rootfs_src: str, cfg: dict, image_id: str = None) -> str:
+        """Commit a rootfs tree + OCI config as an internal image.
+
+        Shared by build (_commit), load and commit: tmp dir with a unique
+        suffix (thread-safe), reflink copy, wrapped {"config": cfg} shape.
+        When image_id is None it is derived as sha256 of the config JSON.
+        """
+        import uuid
+        if image_id is None:
+            body = json.dumps(cfg, sort_keys=True).encode()
+            image_id = "sha256:" + hashlib.sha256(body).hexdigest()
+        img_dir = self.image_dir(image_id)
+        if os.path.isdir(os.path.join(img_dir, "rootfs")):
+            return image_id
+        tmp = img_dir + ".tmp." + uuid.uuid4().hex
+        try:
+            copy_tree_fast(rootfs_src, os.path.join(tmp, "rootfs"))
+            atomic_write_bytes(os.path.join(tmp, "config.json"),
+                               json.dumps({"config": cfg}).encode())
+            atomic_write_bytes(os.path.join(tmp, "manifest.json"),
+                               b'{"podwispBuilt": true}')
+            os.replace(tmp, img_dir)
+        except BaseException:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        return image_id
+
     def resolve(self, ref_str: str):
         """ref -> image_id; pulls from the registry when absent locally."""
         ref = Reference(ref_str)
-        ref_file = os.path.join(self.refs, ref.original.replace("/", "_"))
+        ref_file = self.ref_path(ref.original)
         if os.path.exists(ref_file):
             with open(ref_file) as f:
                 img_id = f.read().strip()
