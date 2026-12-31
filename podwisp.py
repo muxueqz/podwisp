@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from lib import engine  # noqa: E402
 from lib.net import NetworkError  # noqa: E402
-from lib.util import dir_size, human_size, read_tail_lines, wait_until
+from lib.util import dir_size, human_size, read_tail_lines, shq, wait_until
 from lib.runtime import ContainerRuntime, NoSuchContainerError, \
     RuntimeError_, no_such_container_msg  # noqa: E402
 from lib.store import RegistryError, Store  # noqa: E402
@@ -1590,10 +1590,10 @@ def _overlay_tar(rt: ContainerRuntime, store: Store, meta: dict,
            f"upperdir={bundle}/upper,workdir={bundle}/work,userxattr")
     merged = os.path.join(bundle, "rootfs")
     with open(script, "w") as f:
-        f.write(f"mkdir -p {merged} {bundle}/upper {bundle}/work\n"
-                f"mount -t overlay overlay -o {ovl} {merged}\n"
-                f"tar -cf {out_tar} -C {merged} .\n"
-                f"touch {out_tar}.done\n")
+        f.write(f"mkdir -p {shq(merged)} {shq(bundle + '/upper')} {shq(bundle + '/work')}\n"
+                f"mount -t overlay overlay -o {shq(ovl)} {shq(merged)}\n"
+                f"tar -cf {shq(out_tar)} -C {shq(merged)} .\n"
+                f"touch {shq(out_tar + '.done')}\n")
     try:
         os.unlink(out_tar + ".done")
     except OSError:

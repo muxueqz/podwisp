@@ -21,7 +21,7 @@ import os
 import shutil
 import subprocess
 
-from lib.util import wait_until
+from lib.util import overlay_opts, shq, wait_until
 
 # Overlay mounting needs user+mount ns; non-host networks additionally need net ns
 _KEEPER_UNSHARE = ["unshare", "--user", "--map-root-user", "--mount", "--net"]
@@ -187,14 +187,13 @@ def start_keeper(run_root: str, name: str, ovl_opts: dict,
         except OSError:
             pass
     mount_cmd = (f"mount -t overlay overlay -o "
-                 f"lowerdir={ovl_opts['lower']},upperdir={ovl_opts['upper']},"
-                 f"workdir={ovl_opts['work']},userxattr {ovl_opts['merged']}")
+                 f"{shq(overlay_opts(ovl_opts['lower'], ovl_opts['upper'], ovl_opts['work']))} {shq(ovl_opts['merged'])}")
     if netavark_cmd:
         script = (
             f"{mount_cmd} || exit 1\n"
             f"unshare --net -- sleep infinity &\n"
             f"CPID=$!\n"
-            f"echo $CPID > {state}/netns.pid\n"
+            f"echo $CPID > {shq(os.path.join(state, 'netns.pid'))}\n"
             f"{netavark_cmd}\n"
             f"wait $CPID 2>/dev/null\n"
             f"exec sleep infinity\n"
@@ -337,12 +336,12 @@ def refresh_aardvark(run_root: str, netname: str, entries, port: int = 53,
         # user-ns and can setns into it. pasta provides outbound
         # connectivity for the netns (aardvark upstream forwarding) and stays
         # resident.
-        f.write("unshare --net -- sh -c "
-                f"'ip link set lo up 2>/dev/null || true; "
-                f"echo $$ > {pid_file}; "
-                f"exec {aar} --config {d} --port {port} run' &\n"
+        _inner = (f"ip link set lo up 2>/dev/null || true; "
+                  f"echo $$ > {shq(pid_file)}; "
+                  f"exec {shq(aar)} --config {shq(d)} --port {port} run")
+        f.write(f"unshare --net -- sh -c {shq(_inner)} &\n"
                 "sleep 0.5\n"
-                "NP=$(cat " + pid_file + ")\n"
+                "NP=$(cat " + shq(pid_file) + ")\n"
                 "pasta --netns /proc/$NP/ns/net --no-pidns --config-net "
                 ">/dev/null 2>&1 &\n"
                 "wait\n")
@@ -593,9 +592,9 @@ def netavark_prepare(net_cfg: dict, container_name: str, ports: list,
     nv, aa = _bin("netavark"), _bin("aardvark-dns")
     out = os.path.join(state_dir, "netavark-out.json")
     err = os.path.join(state_dir, "netavark.log")
-    return (f'sed "s|__NETNS_PID__|$CPID|" {request_path} > {request_path}.final && '
-            f"{nv} --rootless true -f {request_path}.final -a {aa} "
-            f"setup /proc/$CPID/ns/net > {out} 2> {err}")
+    return (f'sed "s|__NETNS_PID__|$CPID|" {shq(request_path)} > {shq(request_path + ".final")} && '
+            f"{shq(nv)} --rootless true -f {shq(request_path + '.final')} -a {shq(aa)} "
+            f"setup /proc/$CPID/ns/net > {shq(out)} 2> {shq(err)}")
 
 
 def netavark_setup(net_cfg: dict, holder: dict, container_name: str,

@@ -868,3 +868,38 @@ class TestServeInstanceState(unittest.TestCase):
             for srv in servers:
                 srv.server_close()
         self.assertFalse(hasattr(podwisp, "CAPTURE"))
+
+
+class TestShellQuoting(unittest.TestCase):
+    def test_keeper_script_quotes_paths_with_spaces(self):
+        from lib import net as net_mod
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        run_root = os.path.join(tmp, "run root")
+        captured = {}
+
+        def fake_run(run_root_, script_path, log_path):
+            with open(script_path) as f:
+                captured["script"] = f.read()
+
+        with mock.patch.object(net_mod, "start_nsd", return_value={"pid": 4242}), \
+             mock.patch.object(net_mod, "run_in_nsd", side_effect=fake_run):
+            net_mod.start_keeper(run_root, "web", {
+                "lower": "/img dir/rootfs", "upper": "/up per",
+                "work": "/work dir", "merged": "/merged dir"})
+        self.assertIn("'lowerdir=/img dir/rootfs", captured["script"])
+        self.assertIn("'/merged dir'", captured["script"])
+
+    def test_start_cmd_quotes_overlay_and_target(self):
+        import types
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        rt = _fake_runtime(tmp)
+        rt.runtime = "crun"
+        rt.overlay_ok = True
+        rt.store = types.SimpleNamespace(
+            image_dir=lambda iid: "/img dir/" + iid)
+        rt.get = lambda n: {"name": "web", "network": "host", "ports": [],
+                            "image": "sha256:x"}
+        cmd = rt._start_cmd("web", detach=False)
+        joined = " ".join(cmd)
+        self.assertIn("'lowerdir=/img dir/sha256:x/rootfs", joined)
+        self.assertIn("/bundles/web/rootfs", joined)

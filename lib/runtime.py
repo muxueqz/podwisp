@@ -20,7 +20,7 @@ from shlex import join as shlex_join
 from lib import net
 from lib.state import ContainerState
 from lib.store import Store
-from lib.util import overlay_opts, wait_until
+from lib.util import overlay_opts, shq, wait_until
 
 
 class Runtime_(Exception):
@@ -283,7 +283,8 @@ class ContainerRuntime:
         ovl = overlay_opts(f"{self.store.image_dir(meta['image'])}/rootfs",
                            f"{bundle}/upper", f"{bundle}/work")
         if self.overlay_ok:
-            inner = (f"mount -t overlay overlay -o {ovl} {bundle}/rootfs "
+            inner = (f"mount -t overlay overlay -o {shq(ovl)} "
+                     f"{shq(bundle + '/rootfs')} "
                      f"&& exec {shlex_join(wrapped)}")
             return ["unshare", "--user", "--map-root-user", "--mount", "--", "sh", "-c", inner]
         inner = f"exec {shlex_join(wrapped)}"
@@ -709,14 +710,15 @@ class ContainerRuntime:
                     f"{self.store.image_dir(meta['image'])}/rootfs",
                     f"{bundle}/upper", f"{bundle}/work")
                 script_lines.append(
-                    f"mount -t overlay overlay -o {ovl} {bundle}/rootfs || exit 1")
+                    f"mount -t overlay overlay -o {shq(ovl)} "
+                    f"{shq(bundle + '/rootfs')} || exit 1")
         else:
             # host network: mount the overlay inside nsd before crun
             script_lines.append(
                 f"mount -t overlay overlay -o " +
-                overlay_opts(f"{self.store.image_dir(meta['image'])}/rootfs",
-                             f"{bundle}/upper", f"{bundle}/work") +
-                f" {bundle}/rootfs || exit 1")
+                shq(overlay_opts(f"{self.store.image_dir(meta['image'])}/rootfs",
+                                 f"{bundle}/upper", f"{bundle}/work")) +
+                f" {shq(bundle + '/rootfs')} || exit 1")
         # stop-then-start flow: leftover crun state (stopped/created) makes
         # run fail with "already exists" — clear the state before run (the
         # config.json stays in the bundle)
@@ -749,7 +751,7 @@ class ContainerRuntime:
             pid_file = os.path.join(self.run_root, "netns",
                                     f"net-{meta['network']}", "aardvark.pid")
             script_lines.append(
-                "NS_PID=$(cat " + pid_file + "); "
+                "NS_PID=$(cat " + shq(pid_file) + "); "
                 "nsenter --net=/proc/$NS_PID/ns/net -- sh -c "
                 + _shlex.quote(crun_pipe))
         else:
@@ -1043,6 +1045,4 @@ class ContainerRuntime:
             signal.signal(signal.SIGTERM, old_term)
 
 
-def shlex_quote(s: str) -> str:
-    from shlex import quote
-    return quote(s)
+shlex_quote = shq

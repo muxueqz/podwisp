@@ -5,6 +5,7 @@ exist exactly once.
 """
 
 import os
+import shlex
 import shutil
 import subprocess
 import threading
@@ -50,6 +51,11 @@ def wait_until(predicate, timeout: float, interval: float = 0.1) -> bool:
         if time.monotonic() >= deadline:
             return False
         time.sleep(interval)
+
+
+def shq(value) -> str:
+    """Quote one shell word (paths/names embedded in generated scripts)."""
+    return shlex.quote(str(value))
 
 
 def overlay_opts(lower: str, upper: str, work: str) -> str:
