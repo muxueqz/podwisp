@@ -9,6 +9,7 @@ import json
 import os
 import tarfile
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -1794,3 +1795,244 @@ class TestExecWithoutCommand(unittest.TestCase):
         self.assertEqual(r.returncode, 125)
         self.assertIn('no container with name or ID "ghost" found', r.stderr)
         self.assertNotIn("Traceback", r.stderr)
+
+
+class TestStaticUndefinedNames(unittest.TestCase):
+    def test_no_undefined_names_in_sources(self):
+        import ast as _ast
+        import builtins
+        import glob as _glob
+        builtin = set(dir(builtins))
+        files = sorted(_glob.glob("lib/**/*.py", recursive=True)) + [
+            "podwisp.py", "podwisp_serve.py", "build.py"]
+        bad = {}
+        for f in files:
+            if "__pycache__" in f:
+                continue
+            with open(f) as fh:
+                tree = _ast.parse(fh.read())
+            defined = set(builtin)
+            for n in _ast.walk(tree):
+                if isinstance(n, _ast.Import):
+                    for a in n.names:
+                        defined.add((a.asname or a.name).split(".")[0])
+                elif isinstance(n, _ast.ImportFrom):
+                    for a in n.names:
+                        if a.name != "*":
+                            defined.add(a.asname or a.name)
+                elif isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef,
+                                    _ast.ClassDef)):
+                    defined.add(n.name)
+                    if isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+                        for a in (list(n.args.args) + list(n.args.kwonlyargs)
+                                  + list(n.args.posonlyargs)):
+                            defined.add(a.arg)
+                        if n.args.vararg:
+                            defined.add(n.args.vararg.arg)
+                        if n.args.kwarg:
+                            defined.add(n.args.kwarg.arg)
+                elif isinstance(n, _ast.Lambda):
+                    for a in (list(n.args.args) + list(n.args.kwonlyargs)
+                              + list(n.args.posonlyargs)):
+                        defined.add(a.arg)
+                    if n.args.vararg:
+                        defined.add(n.args.vararg.arg)
+                    if n.args.kwarg:
+                        defined.add(n.args.kwarg.arg)
+                elif isinstance(n, _ast.Name) and isinstance(n.ctx, (_ast.Store, _ast.Del)):
+                    defined.add(n.id)
+                elif isinstance(n, _ast.ExceptHandler) and n.name:
+                    defined.add(n.name)
+                elif isinstance(n, _ast.comprehension):
+                    for t in _ast.walk(n.target):
+                        if isinstance(t, _ast.Name):
+                            defined.add(t.id)
+                elif isinstance(n, (_ast.With, _ast.AsyncWith)):
+                    for item in n.items:
+                        if item.optional_vars:
+                            for t in _ast.walk(item.optional_vars):
+                                if isinstance(t, _ast.Name):
+                                    defined.add(t.id)
+            missing = sorted({
+                (n.id, n.lineno) for n in _ast.walk(tree)
+                if isinstance(n, _ast.Name) and isinstance(n.ctx, _ast.Load)
+                and n.id not in defined
+                and not (n.id.startswith("__") and n.id.endswith("__"))})
+            if missing:
+                bad[f] = missing[:5]
+        self.assertEqual(bad, {})
+
+
+class TestSplitRegressionPaths(unittest.TestCase):
+    def test_auth_login_logout_parsing(self):
+        import argparse as _ap
+        import contextlib
+        import io
+        tmp = _test_tmp()
+        af = os.path.join(tmp, "auth.json")
+        store = types.SimpleNamespace(root=tmp)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = podwisp.cmd_login(store, None, _ap.Namespace(
+                command="login",
+                rest=["-u", "bob", "-p", "secret", "-a", af, "reg.example"]))
+        self.assertEqual(rc, 0)
+        with open(af) as f:
+            data = json.load(f)
+        import base64
+        self.assertEqual(data["auths"]["reg.example"]["auth"],
+                         base64.b64encode(b"bob:secret").decode())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = podwisp.cmd_logout(store, None, _ap.Namespace(
+                command="logout", rest=["-a", af, "reg.example"]))
+        self.assertEqual(rc, 0)
+        self.assertIn("Removed login credentials", out.getvalue())
+
+    def test_top_delegates_to_exec(self):
+        import argparse as _ap
+        calls = []
+        with mock.patch("lib.commands.container_query.cmd_exec",
+                        side_effect=lambda rt, st, ns: calls.append(ns) or 0):
+            rc = podwisp.cmd_top(object(), None, _ap.Namespace(
+                command="top", rest=["web"]))
+            podwisp.cmd_top(object(), None, _ap.Namespace(
+                command="top", rest=["web", "aux"]))
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls[0].rest, ["web", "ps", "-ef"])
+        self.assertEqual(calls[1].rest, ["web", "aux"])
+
+    def test_pasta_attach_command_and_failure(self):
+        from lib import net as net_mod
+        proc = types.SimpleNamespace(poll=lambda: None)
+        with mock.patch.object(net_mod.nsd.subprocess, "Popen",
+                               return_value=proc) as popen, \
+             mock.patch.object(net_mod.nsd.time, "sleep", lambda s: None):
+            net_mod.pasta_attach("/proc/1/ns/net", "/proc/2/ns/user",
+                                 ["8080:80", "5353:53/udp"])
+        argv = popen.call_args[0][0]
+        self.assertEqual(argv[:4], ["pasta", "--netns", "/proc/1/ns/net",
+                                    "--userns"])
+        self.assertIn("-t", argv)
+        self.assertIn("8080:80", argv)
+        log = os.path.join(_test_tmp(), "pasta.log")
+        with open(log, "w") as f:
+            f.write("boom detail")
+        def _boom():
+            with open(log, "w") as f:
+                f.write("boom detail")
+            return 1
+        bad = types.SimpleNamespace(poll=_boom)
+        with mock.patch.object(net_mod.nsd.subprocess, "Popen", return_value=bad), \
+             mock.patch.object(net_mod.nsd.time, "sleep", lambda s: None):
+            with self.assertRaises(RuntimeError) as cm:
+                net_mod.pasta_attach("/proc/1/ns/net", "/proc/2/ns/user",
+                                     ["80:80"], log_path=log)
+        self.assertIn("boom detail", str(cm.exception))
+
+    def test_runtime_exec_script_quotes_and_capture(self):
+        import contextlib
+        import io
+        tmp = _test_tmp()
+        rt = _fake_runtime(tmp)
+        rt.runtime = "crun"
+        rt.overlay_ok = True
+        rt.capture_output = True
+        rt.store = types.SimpleNamespace(
+            image_dir=lambda iid: "/img dir/" + iid.replace(":", "_"),
+            image_config=lambda iid: {"config": {}})
+        rt.state.put("web", {"name": "web", "image": "sha256:x",
+                             "network": "host", "aliases": [], "cwd": "/",
+                             "mounts": [{"source": "/host file", "destination": "/mnt/f",
+                                         "rw": False}]})
+        os.makedirs(os.path.join(rt.bundles, "web", "rootfs"), exist_ok=True)
+        ret = types.SimpleNamespace(returncode=3, stdout="out", stderr="err")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("lib.runtime.exec.subprocess.run",
+                        return_value=ret) as run, \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = rt.exec("web", ["echo", "hi"], env=["A=B"], workdir="/w")
+        self.assertEqual(rc, 3)
+        self.assertEqual(out.getvalue(), "out")
+        self.assertEqual(err.getvalue(), "err")
+        cmd = run.call_args[0][0]
+        script = cmd[-1]
+        self.assertIn("/img dir/sha256_x/rootfs", script)
+        self.assertIn("'/host file'", script)
+        self.assertIn("/rootfs/mnt/f", script)
+        self.assertRegex(script, r"exec python3 -c .* /w ")
+        self.assertTrue(script.rstrip().endswith("echo hi"))
+
+    def test_runtime_delete_tears_down_keeper(self):
+        from lib import net as net_mod
+        tmp = _test_tmp()
+        rt = _fake_runtime(tmp)
+        rt.runtime = "crun"
+        meta = {"name": "web", "image": "sha256:x", "network": "demo",
+                "net_driver": "netavark", "keeper": {"pid": 4321}}
+        rt.state.put("web", meta)
+        os.makedirs(os.path.join(rt.bundles, "web"))
+        with mock.patch.object(net_mod, "load_networks",
+                               return_value={"demo": {"name": "demo"}}), \
+             mock.patch.object(net_mod, "netavark_teardown") as teardown, \
+             mock.patch.object(net_mod, "stop_keeper") as stop_k, \
+             mock.patch("lib.runtime.lifecycle.subprocess.run") as subp, \
+             mock.patch.object(ContainerRuntime, "refresh_dns_all"):
+            rt.delete("web")
+        teardown.assert_called_once()
+        stop_k.assert_called_once_with(4321)
+        self.assertTrue(any("umount" in c[0][0] for c in subp.call_args_list))
+        self.assertEqual(rt.state.load(), {})
+
+    def test_netops_netavark_fallback_to_shared_and_host(self):
+        from lib.runtime import netops
+        from lib.runtime.common import RuntimeError_
+        tmp = _test_tmp()
+        bundle = os.path.join(tmp, "bundles", "web"); os.makedirs(bundle)
+        rt = types.SimpleNamespace(
+            run_root=tmp, overlay_ok=True,
+            store=types.SimpleNamespace(image_dir=lambda i: os.path.join(tmp, "img")),
+            _load_containers=lambda: {},
+            status=lambda n: "stopped")
+        with mock.patch("lib.runtime.netops.net.load_networks",
+                        return_value={"demo": {"name": "demo", "driver": "netavark",
+                                               "subnet": "10.1.0.0/24",
+                                               "gateway": "10.1.0.1"}}), \
+             mock.patch("lib.runtime.netops.net._bin", return_value=__file__), \
+             mock.patch("lib.runtime.netops.net.netavark_prepare", return_value="nv"), \
+             mock.patch("lib.runtime.netops.net.start_keeper",
+                        side_effect=RuntimeError_("no setns")), \
+             mock.patch("lib.runtime.netops.net.netns_joinable_from_nsd",
+                        return_value=False), \
+             mock.patch("lib.runtime.netops.net.refresh_aardvark",
+                        return_value={"pid": 1}) as refresh:
+            import contextlib, io
+            err = io.StringIO()
+            args = {"network": "demo", "ports": []}
+            with contextlib.redirect_stderr(err):
+                netops.setup_create_network(rt, "web", "sha256:x", bundle, args)
+            self.assertIn("falling back to shared netns", err.getvalue())
+            self.assertEqual(args["net_driver"], "shared")
+            self.assertIsNone(args["ns"])
+            refresh.assert_called_once()
+            with open(os.path.join(bundle, "upper", "etc", "resolv.conf")) as f:
+                self.assertEqual(f.read(), "nameserver 127.0.0.1\n")
+        # aardvark unavailable -> degrade to host networking
+        args = {"network": "demo", "ports": []}
+        with mock.patch("lib.runtime.netops.net.load_networks",
+                        return_value={"demo": {"name": "demo", "driver": "netavark",
+                                               "subnet": "10.1.0.0/24",
+                                               "gateway": "10.1.0.1"}}), \
+             mock.patch("lib.runtime.netops.net._bin", return_value=__file__), \
+             mock.patch("lib.runtime.netops.net.netavark_prepare", return_value="nv"), \
+             mock.patch("lib.runtime.netops.net.start_keeper",
+                        side_effect=RuntimeError_("no setns")), \
+             mock.patch("lib.runtime.netops.net.netns_joinable_from_nsd",
+                        return_value=False), \
+             mock.patch("lib.runtime.netops.net.refresh_aardvark",
+                        side_effect=__import__('lib.net', fromlist=['NetworkError']).NetworkError("no dns")):
+            import contextlib, io
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                netops.setup_create_network(rt, "web", "sha256:x", bundle, args)
+            self.assertEqual(args["network"], "host")

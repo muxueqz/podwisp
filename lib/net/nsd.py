@@ -7,6 +7,8 @@ import time
 
 from lib.util import overlay_opts, shq, wait_until
 
+from .ports import parse_ports
+
 DEVNULL = subprocess.DEVNULL
 
 

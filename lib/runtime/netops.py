@@ -95,17 +95,17 @@ def setup_create_network(rt, name: str, image_id: str, bundle: str,
                 if not dns_ips:
                     raise RuntimeError_("netavark output has no "
                                         "dns_server_ips")
-                with open(os.path.join(bundle, "upper", "etc",
-                                       "resolv.conf"), "w") as f:
+                etc = os.path.join(bundle, "upper", "etc")
+                os.makedirs(etc, exist_ok=True)
+                with open(os.path.join(etc, "resolv.conf"), "w") as f:
                     f.write("".join(f"nameserver {ip}\n" for ip in dns_ips))
                 netavark_ok = True
             except (RuntimeError_, OSError, ValueError) as e:
                 # setns denied in nested sandboxes etc.: fall back to
                 # shared netns + aardvark
-                import sys as _sys
                 print(f"podwisp: netavark setup unavailable ({e}); "
                       f"falling back to shared netns + aardvark-dns",
-                      file=_sys.stderr)
+                      file=sys.stderr)
                 if keeper and keeper.get("pid"):
                     net.stop_keeper(keeper["pid"])
                 keeper = None
@@ -135,8 +135,9 @@ def setup_create_network(rt, name: str, image_id: str, bundle: str,
                     restart_shared_peers(rt, args["network"], name)
                 args["ns"] = None
                 args["net_driver"] = "shared"
-                with open(os.path.join(bundle, "upper", "etc",
-                                       "resolv.conf"), "w") as f:
+                etc = os.path.join(bundle, "upper", "etc")
+                os.makedirs(etc, exist_ok=True)
+                with open(os.path.join(etc, "resolv.conf"), "w") as f:
                     f.write("nameserver 127.0.0.1\n")
         if keeper and netavark_ok:
             args["ns"] = keeper

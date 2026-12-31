@@ -8,10 +8,9 @@ import sys
 from shlex import join as shlex_join
 
 from lib import net
-from lib.util import overlay_opts, wait_until
+from lib.util import overlay_opts, shq as shlex_quote, wait_until
 
 from .common import no_such_container_msg
-from . import netops
 
 
 class ExecMixin:

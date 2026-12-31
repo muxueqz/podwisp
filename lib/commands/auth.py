@@ -4,7 +4,7 @@ import json
 import os
 import sys
 
-from lib.cliutil import die, die_error, die_usage
+from lib.cliutil import _opt, _parse_simple_flags, die, die_error, die_usage
 from lib.runtime import ContainerRuntime
 from lib.store import Store
 

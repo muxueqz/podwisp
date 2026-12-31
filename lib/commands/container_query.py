@@ -12,6 +12,7 @@ from lib import engine
 from lib.cliutil import (
     _opt, _parse_simple_flags, die, die_usage, group_sub, no_such_container,
     rel_time)
+from lib.commands.exec import cmd_exec
 from lib.runtime import ContainerRuntime, RuntimeError_
 from lib.store import Store
 from lib.util import read_tail_lines
