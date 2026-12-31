@@ -1260,3 +1260,39 @@ class TestNetworkLsRegression(unittest.TestCase):
         r = cli("network", "ls", "--format", "{{.Name}}")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("nettest1", r.stdout)
+
+
+class TestBuildRunIntegration(unittest.TestCase):
+    def test_run_copy_env_build_and_cache(self):
+        from lib.build import PythonBuilder
+        import types as _types
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        store = Store(tmp)
+        src = os.path.join(tmp, "base"); os.makedirs(src)
+        base_id = store.create_image(src, {"Env": ["PATH=/bin"]})
+        store.write_ref("base:latest", base_id)
+        fake = os.path.join(tmp, "crun")
+        with open(fake, "w") as f:
+            f.write("#!/usr/bin/env python3\n" + FAKE_CRUN)
+        os.chmod(fake, 0o755)
+        rt = _types.SimpleNamespace(runtime=fake, run_root=tmp)
+        ctx = os.path.join(tmp, "ctx"); os.makedirs(ctx)
+        with open(os.path.join(ctx, "hello.txt"), "w") as f:
+            f.write("copied")
+        df = os.path.join(ctx, "Dockerfile")
+        with open(df, "w") as f:
+            f.write("FROM base:latest\nCOPY hello.txt /hello.txt\n"
+                    "RUN touch /marker\nENV A=1\n")
+        final = PythonBuilder(rt, store).build(ctx, df, tag="app:latest")
+        rootfs = os.path.join(store.image_dir(final), "rootfs")
+        with open(os.path.join(rootfs, "hello.txt")) as f:
+            self.assertEqual(f.read(), "copied")
+        self.assertIn("A=1", store.image_config(final)["config"]["Env"])
+        log_path = os.path.join(tmp, "crun-root", "fake-log.txt")
+        runs1 = [l for l in open(log_path).read().splitlines() if l.startswith("run ")]
+        self.assertEqual(len(runs1), 1)
+        # second build: every step cached, fake crun not invoked again
+        final2 = PythonBuilder(rt, store).build(ctx, df, tag="app:latest")
+        self.assertEqual(final2, final)
+        runs2 = [l for l in open(log_path).read().splitlines() if l.startswith("run ")]
+        self.assertEqual(len(runs2), 1)
