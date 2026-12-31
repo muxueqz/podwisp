@@ -15,7 +15,9 @@ podwisp = "podwisp:main"
 
 [tool.setuptools]
 py-modules = ["podwisp", "podwisp_serve"]
-packages = ["lib", "lib.commands"]
+
+[tool.setuptools.packages.find]
+include = ["lib*"]
 
 [tool.setuptools.dynamic]
 version = { attr = "lib.__version__" }
