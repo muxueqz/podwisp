@@ -667,7 +667,8 @@ class TestStreamingBlobFetch(unittest.TestCase):
         store = Store(tempfile.mkdtemp())
         store._candidate_hosts = lambda ref: ["https://reg.example"]
         import lib.store as store_mod
-        return store, store_mod
+        import lib.store.registry as registry_mod
+        return store, registry_mod
 
     def test_stream_to_path_matches_digest(self):
         store, store_mod = self._store_with_fake_http(b"hello-config")
@@ -1209,7 +1210,8 @@ class TestPullAuthFlow(unittest.TestCase):
             raise ue.HTTPError(url, 401, "unauthorized", {
                 "WWW-Authenticate": 'Bearer realm="https://auth.example/token",service="svc"'}, None)
 
-        with mock.patch.object(sm, "_http", side_effect=fake_http):
+        import lib.store.registry as reg_mod
+        with mock.patch.object(reg_mod, "_http", side_effect=fake_http):
             data, ctype, headers, base = store._pull_manifest(
                 sm.Reference("reg.example/img:v1"))
         self.assertEqual(data, b'{"manifest": true}')
@@ -1230,7 +1232,8 @@ class TestPullAuthFlow(unittest.TestCase):
             seen.append(dict(headers or {}))
             return self._resp(b'{"manifest": true}')
 
-        with mock.patch.object(sm, "_http", side_effect=fake_http):
+        import lib.store.registry as reg_mod
+        with mock.patch.object(reg_mod, "_http", side_effect=fake_http):
             data, _, headers, _ = store._pull_manifest(sm.Reference("reg.example/img:v1"))
         self.assertEqual(len(seen), 1)
         self.assertEqual(headers["Authorization"], "Basic dXNlcjpwYXNz")
