@@ -1331,25 +1331,33 @@ def cmd_logs(rt: ContainerRuntime, store: Store, args):
 
     pos = 0
     if os.path.exists(log):
-        if tail_n is not None and since_ts is None and until_ts is None:
+        if tail_n is not None and tail_n <= 0:
+            pass  # --tail 0: no historical lines
+        elif tail_n is not None and since_ts is None and until_ts is None:
             # bounded read: last N raw lines from EOF, not the whole log
-            lines = read_tail_lines(log, tail_n) if tail_n > 0 else []
+            lines = read_tail_lines(log, tail_n)
+            out = [t for t in (prepare(l) for l in lines) if t is not None]
+            sys.stdout.write("".join(out))
+        elif tail_n is not None:
+            # filtered tail: read backwards in doubling windows until N
+            # prepared lines are collected or the whole file was scanned
+            want = max(tail_n, 1)
+            prepared = []
+            while True:
+                raw_lines = read_tail_lines(log, want)
+                prepared = [t for t in (prepare(l) for l in raw_lines)
+                            if t is not None]
+                if len(prepared) >= tail_n or len(raw_lines) < want:
+                    break
+                want *= 2
+            sys.stdout.write("".join(prepared[-tail_n:]))
         else:
             with open(log, "r", errors="replace") as f:
                 lines = f.read().splitlines(keepends=True)
-            if tail_n is not None and (since_ts is not None or until_ts is not None):
-                # filtered tail: keep scanning semantics simple/correct
-                lines = [t for t in (prepare(l) for l in lines)
-                         if t is not None]
-                sys.stdout.write("".join(lines[-tail_n:] if tail_n > 0 else []))
-                sys.stdout.flush()
-                pos = os.path.getsize(log)
-                lines = None
-        if lines is not None:
             out = [t for t in (prepare(l) for l in lines) if t is not None]
             sys.stdout.write("".join(out))
-            sys.stdout.flush()
-            pos = os.path.getsize(log)
+        sys.stdout.flush()
+        pos = os.path.getsize(log)
     if not follow:
         return 0
     pending = b""

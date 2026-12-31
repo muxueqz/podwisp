@@ -1077,3 +1077,48 @@ class TestFileStateInfo(unittest.TestCase):
             m.return_value.stdout = '{"status": "running", "pid": 7}'
             self.assertEqual(rt.status("web"), "running")
             m.assert_called()
+
+
+class TestDirSizeAndFilteredTail(unittest.TestCase):
+    def test_dir_size_skips_symlinks_single_count(self):
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        with open(os.path.join(tmp, "real"), "wb") as f:
+            f.write(b"x" * 100)
+        os.makedirs(os.path.join(tmp, "sub"))
+        with open(os.path.join(tmp, "sub", "f"), "wb") as f:
+            f.write(b"y" * 50)
+        os.symlink(os.path.join(tmp, "real"), os.path.join(tmp, "link"))
+        os.symlink(os.path.join(tmp, "sub"), os.path.join(tmp, "dirlink"))
+        self.assertEqual(dir_size(tmp), 150)
+
+    def test_logs_filtered_tail_matches_full_scan(self):
+        import argparse as _ap
+        import contextlib
+        import io
+        from datetime import datetime, timezone
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        bundles = os.path.join(tmp, "bundles", "web")
+        os.makedirs(bundles)
+        base = 1700000000
+        lines = []
+        for i in range(50):
+            ts = datetime.fromtimestamp(base + i * 10, tz=timezone.utc).isoformat()
+            lines.append(f"{ts} line{i}\n")
+        with open(os.path.join(bundles, "container.log"), "w") as f:
+            f.writelines(lines)
+
+        class FakeRT:
+            run_root = tmp
+            bundles = os.path.join(tmp, "bundles")
+            def get(self, n): return {"name": "web"}
+            def log_path(self, n): return os.path.join(bundles, "container.log")
+            def status(self, n): return "stopped"
+
+        since = datetime.fromtimestamp(base + 200, tz=timezone.utc).isoformat()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = podwisp.cmd_logs(FakeRT(), None, _ap.Namespace(
+                command="logs",
+                rest=["--tail", "3", "--since", since, "web"]))
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue(), "line47\nline48\nline49\n")

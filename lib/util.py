@@ -79,16 +79,29 @@ def copy_tree_fast(src: str, dst: str):
 
 
 def dir_size(path: str) -> int:
-    """Total apparent size of regular files under path (no subprocess)."""
+    """Total apparent size of regular (non-symlink) files under path.
+
+    Single scandir walk with one stat per entry (entry.stat with
+    follow_symlinks=False). Apparent size, not disk blocks: values differ
+    slightly from the old `du -sh` output (documented in contract)."""
     total = 0
-    for root, dirs, files in os.walk(path):
-        for name in files:
-            try:
-                st = os.lstat(os.path.join(root, name))
-            except OSError:
-                continue
-            if os.path.isfile(os.path.join(root, name)) and not os.path.islink(os.path.join(root, name)):
-                total += st.st_size
+    stack = [path]
+    while stack:
+        try:
+            it = os.scandir(stack.pop())
+        except OSError:
+            continue
+        with it:
+            for entry in it:
+                try:
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+                    elif entry.is_file(follow_symlinks=False):
+                        total += entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    continue
     return total
 
 
