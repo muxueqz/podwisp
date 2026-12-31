@@ -14,10 +14,12 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from lib import engine  # noqa: E402
-from lib.cliutil import COMMAND_HELP, COMMAND_USAGE, GROUP_SUBCOMMANDS, \
-    _for_each_name, _normalize_signal, _opt, _parse_simple_flags, \
-    _parse_timeout, die, die_error, die_usage, group_sub, no_such_container, \
-    print_group_help, rel_time  # noqa: E402
+from lib.cliutil import (
+    _for_each_name, _normalize_signal, _opt, _parse_simple_flags,
+    _parse_timeout, die, die_error, die_usage, group_sub, no_such_container,
+    print_group_help, rel_time)  # noqa: E402
+from lib.commands import COMMAND_HELP, COMMAND_USAGE, COMMANDS, \
+    GROUP_SUBCOMMANDS, cmd_version  # noqa: E402,F401
 from lib.config import DEFAULT_CONFIG, load_config, resolve_run_root  # noqa: E402
 from lib.commands.auth import _authfile_path, _read_authfile, _write_authfile, \
     cmd_login, cmd_logout, cmd_search  # noqa: E402,F401
@@ -108,24 +110,6 @@ from lib import __version__ as VERSION
 
 
 
-def cmd_version(rt: ContainerRuntime, store: Store, args):
-    """podman version subset: plain text plus a small --format subset."""
-    opts, _pos = _parse_simple_flags(
-        "version", args.rest or [], value_opts=("f", "format"))
-    fmt = _opt(opts, "f", "format")
-    if fmt == "json":
-        info = {"Client": {"Version": VERSION, "APIVersion": "1.40.0"},
-                "Server": {"Version": VERSION, "APIVersion": "1.40.0"}}
-        print(json.dumps(info, indent=2))
-        return 0
-    if fmt and "{{" in fmt:
-        print(_tmpl_eval(fmt, {"Client": {"Version": VERSION},
-                               "Server": {"Version": VERSION}}))
-        return 0
-    print(f"podwisp version {VERSION}")
-    return 0
-
-
 # pod/network/volume subcommands probed by podman-compose: accepted and ignored
 
 
@@ -190,46 +174,6 @@ def cmd_version(rt: ContainerRuntime, store: Store, args):
 
 
 
-
-COMMANDS = {
-    "pull": cmd_pull,
-    "run": cmd_run,
-    "create": lambda rt, store, args: cmd_run(rt, store, args, create_only=True),
-    "start": cmd_start,
-    "stop": cmd_stop,
-    "rm": cmd_rm,
-    "kill": cmd_kill,
-    "exec": cmd_exec,
-    "ps": cmd_ps,
-    "inspect": cmd_inspect,
-    "logs": cmd_logs,
-    "wait": cmd_wait,
-    "images": cmd_images,
-    "rmi": cmd_rmi,
-    "image": cmd_image,
-    "tag": cmd_tag,
-    "restart": cmd_restart,
-    "port": cmd_port,
-    "container": cmd_container,
-    "rename": cmd_rename,
-    "cp": cmd_cp,
-    "top": cmd_top,
-    "system": cmd_system,
-    "version": cmd_version,
-    "build": cmd_build,
-    "pod": cmd_passthrough,
-    "network": cmd_network,
-    "volume": cmd_volume,
-    "secret": cmd_passthrough,
-    "save": cmd_save,
-    "load": cmd_load,
-    "export": cmd_export,
-    "import": cmd_import,
-    "commit": cmd_commit,
-    "search": cmd_search,
-    "login": cmd_login,
-    "logout": cmd_logout,
-}
 
 # Subcommand help: one-line description + usage template
 

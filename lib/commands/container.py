@@ -457,7 +457,7 @@ def cmd_container(rt: ContainerRuntime, store: Store, args):
             rt.delete(name)
             print(name)
         return 0
-    from podwisp import COMMANDS
+    from lib.commands import COMMANDS
     target = _CONTAINER_DELEGATE.get(sub, sub)
     if target not in COMMANDS:
         die_usage("container", f"unsupported subcommand: {sub}")

@@ -1526,3 +1526,28 @@ class TestServeCliSubprocess(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+class TestCommandRegistry(unittest.TestCase):
+    def test_single_table_consistency(self):
+        from lib.commands import COMMANDS, COMMAND_HELP, COMMAND_USAGE, \
+            GROUP_SUBCOMMANDS
+        self.assertTrue(set(COMMANDS) <= set(COMMAND_HELP))
+        self.assertTrue(set(COMMANDS) <= set(COMMAND_USAGE))
+        self.assertIn("serve", COMMAND_HELP)
+        self.assertIn("serve", COMMAND_USAGE)
+        for gname, subs in GROUP_SUBCOMMANDS.items():
+            self.assertIn(gname, COMMANDS)
+            self.assertTrue(subs)
+        self.assertIn("rename", COMMAND_HELP)
+
+    def test_rename_help_works(self):
+        import subprocess
+        import sys
+        env = dict(os.environ)
+        env["HOME"] = _test_tmp()
+        env["XDG_RUNTIME_DIR"] = _test_tmp()
+        r = subprocess.run([sys.executable, "podwisp.py", "rename", "--help"],
+                           capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("rename", r.stdout)

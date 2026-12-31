@@ -7,112 +7,16 @@ from lib import engine
 from lib.runtime import NoSuchContainerError, RuntimeError_, no_such_container_msg
 
 
-CONTAINER_SUBCOMMANDS = ["exec", "inspect", "kill", "logs", "ls", "prune",
-                         "ps", "restart", "rm", "run", "start", "stop"]
-
-
-COMMAND_HELP = {
-    "pull": "Pull an image into local storage",
-    "run": "Run a new container",
-    "create": "Create a container without starting it (podman-compose)",
-    "start": "Start a created container",
-    "stop": "Stop a container",
-    "rm": "Remove containers",
-    "kill": "Force kill a container",
-    "exec": "Run a command inside a running container",
-    "ps": "List containers",
-    "inspect": "Show container/image details",
-    "logs": "Fetch container logs (per-line RFC3339 stamps)",
-    "wait": "Wait for a container to stop",
-    "images": "List local images",
-    "rmi": "Remove images (untag refs, delete when unused)",
-    "image": "Manage images (ls/rm)",
-    "tag": "Add additional names to an image",
-    "restart": "Restart containers",
-    "port": "List port mappings of a container",
-    "container": "Manage containers (ls/run/exec/rm/prune/...)",
-    "cp": "Copy files between containers and the host",
-    "top": "Display the running processes of a container",
-    "system": "Manage podwisp (df/prune)",
-    "build": "Build an image from a Dockerfile (Python backend, cached)",
-    "serve": "Start the unix socket server (Docker Engine API subset)",
-    "version": "Show the version",
-    "pod": "Pod compat placeholder (accepted and ignored)",
-    "network": "Manage user-defined networks (create/ls/rm)",
-    "volume": "Manage named volumes (create/ls/rm/inspect)",
-    "secret": "Secret compat placeholder (accepted and ignored)",
-    "save": "Save images to a docker-archive tarball",
-    "load": "Load images from a docker-archive tarball",
-    "export": "Export a container's rootfs as a tarball",
-    "import": "Import a rootfs tarball as an image",
-    "commit": "Create an image from a container's current state",
-    "search": "Search the docker.io registry for images",
-    "login": "Log in to a registry (credentials stored in the authfile)",
-    "logout": "Remove registry credentials from the authfile",
-}
-
-
-GROUP_SUBCOMMANDS = {
-    "image": ["ls", "rm"],
-    "container": CONTAINER_SUBCOMMANDS,
-    "system": ["df", "prune"],
-    "network": ["create", "connect", "disconnect", "exists", "inspect",
-                "ls", "rm"],
-    "volume": ["create", "exists", "inspect", "ls", "rm"],
-    "pod": ["create", "exists", "inspect", "kill", "ps", "rm", "start", "stop"],
-    "secret": ["create", "inspect", "ls", "rm"],
-}
-
-
-COMMAND_USAGE = {
-    "pull": "pull <image-ref>...",
-    "run": "run [-d] [--rm] [--name N] [--network=host|pasta|none] [-v host:ctr[:ro]] "
-           "[-e K=V] [-w dir] [-p host:ctr] [--label K=V] [--mount ...] "
-           "[--entrypoint CMD] <image> [command...]",
-    "create": "create [same options as run] <image>",
-    "start": "start [-a|--attach] <container>...",
-    "stop": "stop [-t|--time SECONDS] <container>...",
-    "rm": "rm [-f|--force] [-t|--time SECONDS] <container>...",
-    "kill": "kill [-s|--signal SIG] <container>...",
-    "exec": "exec [-e K=V] [-w dir] [-it] <container> <command> [args...]",
-    "logs": "logs [-f|--follow] [--tail N|-n N] [-t|--timestamps] "
-            "[--since TS] [--until TS] [-l|--latest] <container>",
-    "rmi": "rmi [-f|--force] [-a|--all] <image>...",
-    "image": "image [ls|rm] [--force] [--all] [image...]",
-    "tag": "tag <image> <new-ref>...",
-    "restart": "restart [-t|--time SECONDS] <container>...",
-    "port": "port <container> [port[/proto]]",
-    "rename": "rename <container> <new-name>",
-    "container": "container [ls|ps|run|create|start|stop|rm|exec|inspect|logs|"
-                 "kill|restart|prune] ...",
-    "cp": "cp [-a] [container:]src [container:]dest",
-    "top": "top <container> [ps-flags...]",
-    "system": "system [df|prune] [--force] [--volumes]",
-    "ps": "ps [-a|--all] [-q|--quiet] [--filter label=K=V] "
-          "[--format json|{{.Names}}]",
-    "inspect": "inspect [--format={{.State.Status}}] <name>...",
-    "wait": "wait [-c|--condition COND] <container>...",
-    "images": "images [-q|--quiet] [--format json|{{.Repository}}]",
-    "build": "build [-t tag] [-f Dockerfile path] [--target stage] [--build-arg K=V] <context dir>",
-    "serve": "serve [socket path] (default /tmp/podwisp.sock)",
-    "version": "version",
-    "pod": "pod [create|exists|inspect|kill|ps|rm|start|stop] (ignored)",
-    "network": "network [create|exists|inspect|ls|rm] [name] [--subnet CIDR]",
-    "volume": "volume [create|exists|inspect|ls|rm] [name]",
-    "secret": "secret [create|inspect|ls|rm] (ignored)",
-    "save": "save -o <file> <image>...",
-    "load": "load -i <file>",
-    "export": "export -o <file> <container>",
-    "import": "import <tarball> [<ref>]",
-    "commit": "commit <container> [<ref>]",
-    "search": "search <term>",
-    "login": "login [-u user] [-p pass | --password-stdin] [-a authfile] [<registry>]",
-    "logout": "logout [-a authfile] [<registry>]",
-}
+def _tables():
+    """Lazy table lookup (lib.commands imports command modules that import
+    this module, so tables are imported at call time)."""
+    from lib.commands import COMMAND_HELP, COMMAND_USAGE, GROUP_SUBCOMMANDS
+    return COMMAND_HELP, COMMAND_USAGE, GROUP_SUBCOMMANDS
 
 
 def print_group_help(cmd):
     """Bare group command (podman network / volume / ...): show help, exit 0."""
+    COMMAND_HELP, COMMAND_USAGE, GROUP_SUBCOMMANDS = _tables()
     print(COMMAND_HELP[cmd])
     print(f"\nUsage: podwisp {COMMAND_USAGE[cmd]}")
     print("\nAvailable Commands:")
@@ -131,6 +35,7 @@ def group_sub(args) -> str:
     sub = rest[0]
     if sub.startswith("-"):
         die_usage(args.command, f"Unknown option: {sub}")
+    _h, _u, GROUP_SUBCOMMANDS = _tables()
     if sub not in GROUP_SUBCOMMANDS.get(args.command, []):
         die_usage(args.command, f"Unknown command: {sub}")
     return sub
@@ -172,6 +77,7 @@ def _for_each_name(names, fn):
 
 def die_usage(cmd, msg):
     """CLI errors mirror podman: usage to stderr, exit 125."""
+    _h, COMMAND_USAGE, _g = _tables()
     print(f"podwisp: {msg}", file=sys.stderr)
     print(f"Usage: podwisp {COMMAND_USAGE.get(cmd, cmd)}", file=sys.stderr)
     print(f"See 'podwisp {cmd} --help' for details.", file=sys.stderr)
