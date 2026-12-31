@@ -218,29 +218,6 @@ class Store:
                     time.sleep(1 + attempt)
         raise RegistryError(f"pull manifest {ref.original}: all hosts failed ({last_err})")
 
-    def _fetch_blob(self, ref: Reference, digest: str, headers):
-        """Download a blob and verify its sha256; proxy flakiness can corrupt
-        transfers, so retry 3 times."""
-        import time
-        h = dict(headers)
-        h["Accept"] = ACCEPT
-        _, expect_hex = digest.split(":", 1)
-        last_err = None
-        for attempt in range(3):
-            last_err = None
-            for base in self._candidate_hosts(ref):
-                url = f"{base}/v2/{ref.repo_api}/blobs/{digest}"
-                try:
-                    with _http(url, h) as r:
-                        data = r.read()
-                    if hashlib.sha256(data).hexdigest() != expect_hex:
-                        raise RegistryError(f"digest mismatch for {digest}")
-                    return data
-                except (OSError, http.client.HTTPException) as e:
-                    last_err = e
-            time.sleep(1 + attempt)
-        raise RegistryError(f"fetch blob {digest}: all hosts failed ({last_err})")
-
     def _fetch_blob_to_path(self, ref: Reference, digest: str, headers, dest: str):
         """Stream a blob to dest.tmp.<uuid> while hashing; os.replace on
         verified digest. Bounded memory regardless of layer size."""
@@ -309,8 +286,9 @@ class Store:
             manifest = json.loads(manifest_data)
 
         config_digest = manifest["config"]["digest"]
-        config_data = self._fetch_blob(ref, config_digest, headers)
-        self._save_blob(config_data)
+        config_blob = self.blob_path(config_digest)
+        if not os.path.exists(config_blob):
+            self._fetch_blob_to_path(ref, config_digest, headers, config_blob)
         img_id = config_digest
 
         for layer in manifest["layers"]:
@@ -322,8 +300,11 @@ class Store:
         img_dir = os.path.join(self.images, img_id.replace(":", "_"))
         if not os.path.isdir(os.path.join(img_dir, "rootfs")):
             os.makedirs(img_dir, exist_ok=True)
-            with open(os.path.join(img_dir, "config.json"), "wb") as f:
-                f.write(config_data)
+            # chunked copy blob -> config.json (no hardlink: a later
+            # config.json rewrite must not truncate the shared blob)
+            with open(config_blob, "rb") as srcf, \
+                    open(os.path.join(img_dir, "config.json"), "wb") as f:
+                shutil.copyfileobj(srcf, f, 1 << 20)
             with open(os.path.join(img_dir, "manifest.json"), "w") as f:
                 json.dump(manifest, f)
             rootfs = os.path.join(img_dir, "rootfs")
@@ -334,19 +315,6 @@ class Store:
         return img_id
 
     # ---------- Unpack (whiteout handling) ----------
-
-    @staticmethod
-    def _decompress(data: bytes, media_type: str) -> bytes:
-        if media_type.endswith("gzip"):
-            return gzip.decompress(data)
-        if media_type.endswith("zstd"):
-            if _zstd is not None:
-                return _zstd.decompress(data)
-            import subprocess
-            p = subprocess.run(["zstd", "-d", "--stdout"], input=data,
-                               capture_output=True, check=True)
-            return p.stdout
-        return data  # uncompressed layer
 
     def _unpack_layers(self, manifest: dict, ref: Reference, headers, rootfs: str):
         for layer in manifest["layers"]:

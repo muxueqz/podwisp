@@ -653,3 +653,68 @@ class TestImageConfigCache(unittest.TestCase):
         store = Store(tempfile.mkdtemp())
         with self.assertRaises(OSError):
             store.image_config("sha256:" + "0" * 64)
+
+
+class _FakeHTTPResponse:
+    def __init__(self, data):
+        self._buf = io.BytesIO(data)
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def read(self, n=-1): return self._buf.read(n)
+
+
+class TestStreamingBlobFetch(unittest.TestCase):
+    def _store_with_fake_http(self, payload):
+        store = Store(tempfile.mkdtemp())
+        store._candidate_hosts = lambda ref: ["https://reg.example"]
+        import lib.store as store_mod
+        return store, store_mod
+
+    def test_stream_to_path_matches_digest(self):
+        store, store_mod = self._store_with_fake_http(b"hello-config")
+        digest = "sha256:" + hashlib.sha256(b"hello-config").hexdigest()
+        dest = os.path.join(store.root, "blob-out")
+        with mock.patch.object(store_mod, "_http",
+                               return_value=_FakeHTTPResponse(b"hello-config")):
+            store._fetch_blob_to_path(store_mod.Reference("img"), digest, {}, dest)
+        with open(dest, "rb") as f:
+            self.assertEqual(f.read(), b"hello-config")
+
+    def test_stream_digest_mismatch_retries_then_raises(self):
+        from lib.store import RegistryError
+        store, store_mod = self._store_with_fake_http(b"tampered")
+        dest = os.path.join(store.root, "blob-out")
+        with mock.patch.object(store_mod, "_http",
+                               return_value=_FakeHTTPResponse(b"tampered")), \
+             mock.patch("time.sleep", lambda *a: None):
+            with self.assertRaises(RegistryError):
+                store._fetch_blob_to_path(
+                    store_mod.Reference("img"), "sha256:" + "0" * 64, {}, dest)
+        self.assertFalse(os.path.exists(dest))
+
+    def test_pull_streams_config_and_writes_config_json(self):
+        store = Store(tempfile.mkdtemp())
+        cfg_digest = "sha256:" + "a" * 64
+        layer_digest = "sha256:" + "b" * 64
+        cfg_bytes = b'{"architecture":"amd64","config":{"Env":["A=1"]}}'
+        manifest = {"config": {"digest": cfg_digest},
+                    "layers": [{"digest": layer_digest}]}
+        fetched = []
+
+        def fake_fetch(ref, digest, headers, dest):
+            fetched.append(digest)
+            with open(dest, "wb") as f:
+                f.write(cfg_bytes if digest == cfg_digest else b"layer")
+
+        store._pull_manifest = lambda ref: (
+            json.dumps(manifest).encode(),
+            "application/vnd.oci.image.manifest.v1+json", {}, "base")
+        store._fetch_blob_to_path = fake_fetch
+        store._unpack_layers = lambda *a, **k: None
+        img_id = store.pull("example.com/img:latest")
+        self.assertEqual(img_id, cfg_digest)
+        self.assertEqual(fetched, [cfg_digest, layer_digest])
+        with open(os.path.join(store.image_dir(img_id), "config.json"), "rb") as f:
+            self.assertEqual(f.read(), cfg_bytes)
+        self.assertEqual(store.read_ref_file(store.ref_path("example.com/img:latest")),
+                         cfg_digest)
