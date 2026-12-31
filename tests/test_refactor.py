@@ -747,3 +747,29 @@ class TestTarRootfs(unittest.TestCase):
             self.assertEqual(hashlib.sha256(f.read()).hexdigest(), digest)
         with _tf.open(path) as tf:
             self.assertEqual(tf.getnames(), [])
+
+
+class TestTemplateRenderRows(unittest.TestCase):
+    def test_render_template_per_row_and_id_alias(self):
+        self.assertEqual(engine.render_template("{{.Repository}}:{{.Tag}}",
+                         {"Repository": "a", "Tag": "1"}), "a:1")
+        self.assertEqual(engine.render_template("{{.ID}}", {"Id": "abc"}), "abc")
+        self.assertEqual(engine.render_template("{{.Id}}", {"ID": "xyz"}), "xyz")
+        self.assertEqual(engine.render_template("{{.Names}}", {"Names": ["web"]}), "web")
+
+    def test_cmd_images_format_rows_differ(self):
+        import argparse as _ap
+        import contextlib
+        import io
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        store = Store(tmp)
+        for name in ("img1", "img2"):
+            src = os.path.join(tmp, "src-" + name); os.makedirs(src)
+            img_id = store.create_image(src, {"Env": []})
+            store.write_ref(f"{name}:latest", img_id)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            podwisp.cmd_images(None, store, _ap.Namespace(
+                command="images", rest=["--format", "{{.Repository}} {{.Tag}}"]))
+        self.assertEqual(out.getvalue().splitlines(),
+                         ["img1 latest", "img2 latest"])

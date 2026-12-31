@@ -196,3 +196,26 @@ def remove_container(rt, name, force=False):
             pass  # best-effort stop; delete below surfaces real errors
     rt.delete(canon)
     return canon
+
+
+import re as _re
+
+_TEMPLATE_RE = _re.compile(r"\{\{(.*?)\}\}")
+
+
+def render_template(fmt, row) -> str:
+    """Render one {{.Field}} template against one row dict.
+
+    The ID/Id spellings are interchangeable (ps rows use Id, image rows
+    use ID/IDFull); list values render as their first element."""
+    def field(m):
+        key = m.group(1).strip().lstrip(".")
+        v = row.get(key)
+        if v is None and key == "ID":
+            v = row.get("Id", "")
+        if v is None and key == "Id":
+            v = row.get("ID", "")
+        if v is None:
+            v = ""
+        return v[0] if isinstance(v, list) and v else v
+    return _TEMPLATE_RE.sub(field, fmt)

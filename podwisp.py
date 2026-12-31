@@ -338,16 +338,7 @@ def cmd_ps(rt: ContainerRuntime, store: Store, args):
         print(json.dumps(rows))
         return
     if fmt:
-        import re
-        out = []
-        for r in rows:
-            def field(m, _r=r):
-                # bound per row: the closure must see THIS row's values
-                key = m.group(1).lstrip(".")
-                v = _r.get(key if key != "ID" else "Id", "")
-                return v if not isinstance(v, list) else v[0]
-            out.append(re.sub(r"\{\{(.*?)\}\}", field, fmt))
-        print("\n".join(out))
+        print("\n".join(engine.render_template(fmt, r) for r in rows))
         return
     print(f"{'CONTAINER ID':<16}{'IMAGE':<24}{'COMMAND':<42}"
           f"{'CREATED':<20}{'STATUS':<24}{'PORTS':<20}{'NAMES'}")
@@ -627,11 +618,7 @@ def cmd_images(rt: ContainerRuntime, store: Store, args):
                           for r in rows]))
         return 0
     if fmt:
-        import re
-        def field(m):
-            key = m.group(1).lstrip(".")
-            return next((r.get(key, "") for r in rows), "")
-        print("\n".join(re.sub(r"\{\{(.*?)\}\}", field, fmt) for r in rows))
+        print("\n".join(engine.render_template(fmt, r) for r in rows))
         return 0
     headers = ("REPOSITORY", "TAG", "IMAGE ID", "CREATED", "SIZE")
     keys = ("Repository", "Tag", "ID", "Created", "Size")
