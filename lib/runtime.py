@@ -843,34 +843,35 @@ class ContainerRuntime:
         # The bundle, crun state and containers.json are all keyed by the
         # real name; a ps-shown hex id prefix must resolve first
         name, _meta = self.require(name)
-        self.state.remove(name)  # first: a crash mid-teardown leaves an
-        # orphan bundle (rediscoverable), not a ghost containers.json entry
-        self._crun("delete", name, check=False)
-        # A failed start leaves crun state dirs that make later runs fail
-        # with "cannot open status file"
-        shutil.rmtree(os.path.join(self.run_root, "crun-root", name),
-                      ignore_errors=True)
-        bundle = os.path.join(self.bundles, name)
-        # non-host network: kill the netns keeper first (deleting the netns
-        # makes pasta exit on its own)
-        if os.path.isdir(bundle):
-            try:
-                with open(os.path.join(bundle, "meta.json")) as f:
-                    meta = json.load(f)
-                keeper = meta.get("keeper")
-                if keeper and keeper.get("pid"):
-                    # best-effort invoker teardown before the keeper dies
-                    user_nets = net.load_networks(self.run_root)
-                    net_cfg = user_nets.get(meta.get("network") or "")
-                    if meta.get("net_driver") == "cni":
-                        net.cni_del(net_cfg, keeper, name)
-                    elif meta.get("net_driver") == "netavark" and net_cfg:
-                        net.netavark_teardown(net_cfg, keeper, name)
-                    net.stop_keeper(keeper["pid"])
-            except (OSError, ValueError):
-                pass
-            subprocess.run(["umount", os.path.join(bundle, "rootfs")], capture_output=True)
-            shutil.rmtree(bundle, ignore_errors=True)
+        with self.state.locked():
+            self.state.remove(name)  # first: a crash mid-teardown leaves an
+            # orphan bundle (rediscoverable), not a ghost containers.json entry
+            self._crun("delete", name, check=False)
+            # A failed start leaves crun state dirs that make later runs fail
+            # with "cannot open status file"
+            shutil.rmtree(os.path.join(self.run_root, "crun-root", name),
+                          ignore_errors=True)
+            bundle = os.path.join(self.bundles, name)
+            # non-host network: kill the netns keeper first (deleting the netns
+            # makes pasta exit on its own)
+            if os.path.isdir(bundle):
+                try:
+                    with open(os.path.join(bundle, "meta.json")) as f:
+                        meta = json.load(f)
+                    keeper = meta.get("keeper")
+                    if keeper and keeper.get("pid"):
+                        # best-effort invoker teardown before the keeper dies
+                        user_nets = net.load_networks(self.run_root)
+                        net_cfg = user_nets.get(meta.get("network") or "")
+                        if meta.get("net_driver") == "cni":
+                            net.cni_del(net_cfg, keeper, name)
+                        elif meta.get("net_driver") == "netavark" and net_cfg:
+                            net.netavark_teardown(net_cfg, keeper, name)
+                        net.stop_keeper(keeper["pid"])
+                except (OSError, ValueError):
+                    pass
+                subprocess.run(["umount", os.path.join(bundle, "rootfs")], capture_output=True)
+                shutil.rmtree(bundle, ignore_errors=True)
         # The shared-netns network's aardvark entries sync with the container
         # deletion; the hosts managed block is refreshed too
         _net = _meta.get("network") if _meta else None
@@ -903,38 +904,39 @@ class ContainerRuntime:
         old = meta.get("name") or old
         if self.status(old) == "running":
             raise RuntimeError_(f"cannot rename running container: {old}")
-        try:
-            renamed = self.state.rename_entry(old, new)
-        except KeyError as e:
-            if e.args and e.args[0] == new:
-                raise RuntimeError_(f"container name already in use: {new}")
-            raise NoSuchContainerError(old)
-        old_bundle = os.path.join(self.bundles, old)
-        new_bundle = os.path.join(self.bundles, new)
-        moved = False
-        try:
-            if os.path.isdir(old_bundle):
-                os.rename(old_bundle, new_bundle)
-                moved = True
-            self.state.write_meta(self.bundles, new, renamed)
-        except OSError as e:
-            if moved:
+        with self.state.locked():
+            try:
+                renamed = self.state.rename_entry(old, new)
+            except KeyError as e:
+                if e.args and e.args[0] == new:
+                    raise RuntimeError_(f"container name already in use: {new}")
+                raise NoSuchContainerError(old)
+            old_bundle = os.path.join(self.bundles, old)
+            new_bundle = os.path.join(self.bundles, new)
+            moved = False
+            try:
+                if os.path.isdir(old_bundle):
+                    os.rename(old_bundle, new_bundle)
+                    moved = True
+                self.state.write_meta(self.bundles, new, renamed)
+            except OSError as e:
+                if moved:
+                    try:
+                        os.rename(new_bundle, old_bundle)
+                    except OSError:
+                        pass
                 try:
-                    os.rename(new_bundle, old_bundle)
-                except OSError:
+                    self.state.rename_entry(new, old)
+                except Exception:
                     pass
-            try:
-                self.state.rename_entry(new, old)
-            except Exception:
-                pass
-            raise RuntimeError_(f"rename {old} -> {new} failed: {e}")
-        old_state = os.path.join(self.run_root, "crun-root", old)
-        if os.path.isdir(old_state):
-            try:
-                os.rename(old_state,
-                          os.path.join(self.run_root, "crun-root", new))
-            except OSError:
-                shutil.rmtree(old_state, ignore_errors=True)
+                raise RuntimeError_(f"rename {old} -> {new} failed: {e}")
+            old_state = os.path.join(self.run_root, "crun-root", old)
+            if os.path.isdir(old_state):
+                try:
+                    os.rename(old_state,
+                              os.path.join(self.run_root, "crun-root", new))
+                except OSError:
+                    shutil.rmtree(old_state, ignore_errors=True)
 
     def exec(self, name: str, command: list, env=None, workdir=None) -> int:
         """exec: rebuild the container's mount view (overlay + binds inside an

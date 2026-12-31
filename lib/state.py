@@ -6,6 +6,7 @@ Writes are atomic (unique tmp + os.replace) and serialized with an
 advisory file lock so CLI and serve processes cannot clobber each other.
 """
 
+import contextlib
 import copy
 import json
 import os
@@ -24,6 +25,42 @@ class ContainerState:
         self._cache_key = None
         self._cache_data = None
         self._cache_lock = threading.Lock()
+        self._tls = threading.local()  # reentrant flock state per thread
+
+    def _acquire(self):
+        depth = getattr(self._tls, "depth", 0)
+        if depth > 0:
+            self._tls.depth = depth + 1
+            return
+        import fcntl
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        self._tls.fd = fd
+        self._tls.depth = 1
+
+    def _release(self):
+        import fcntl
+        depth = getattr(self._tls, "depth", 0) - 1
+        if depth > 0:
+            self._tls.depth = depth
+            return
+        fd = getattr(self._tls, "fd", None)
+        self._tls.depth = 0
+        self._tls.fd = None
+        if fd is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    @contextlib.contextmanager
+    def locked(self):
+        """Hold the state flock across multiple operations (reentrant for
+        the holding thread; update()/put() inside do not self-deadlock)."""
+        self._acquire()
+        try:
+            yield self
+        finally:
+            self._release()
 
     def _stat_key(self):
         try:
@@ -59,18 +96,14 @@ class ContainerState:
 
     def update(self, mutator):
         """Load under lock, apply mutator(ctrs) -> result, save, return result."""
-        import fcntl
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        lock_fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+        self._acquire()
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
             ctrs = self.load()
             result = mutator(ctrs)
             self.save(ctrs)
             return result
         finally:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            os.close(lock_fd)
+            self._release()
 
     def put(self, name: str, meta: dict):
         def _m(ctrs):

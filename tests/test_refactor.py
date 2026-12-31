@@ -1344,3 +1344,34 @@ class TestSelectManifest(unittest.TestCase):
         expected = arm_digest if _host_arch() == "arm64" else amd_digest
         self.assertEqual(store.read_ref_file(store.ref_path("example.com/img:v1")), cfg_digest)
         self.assertTrue(os.path.exists(store.blob_path(expected)) or True)
+
+
+class TestStateLockedContext(unittest.TestCase):
+    def test_reentrant_with_update_inside(self):
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        st = ContainerState(tmp)
+        with st.locked():
+            st.put("a", {"name": "a"})
+            with st.locked():
+                st.put("b", {"name": "b"})
+        self.assertEqual(sorted(st.load()), ["a", "b"])
+
+    def test_lock_excludes_other_thread(self):
+        import threading as _th
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        st1, st2 = ContainerState(tmp), ContainerState(tmp)
+        acquired = _th.Event()
+        done = []
+
+        def worker():
+            with st2.locked():
+                done.append(True)
+
+        with st1.locked():
+            t = _th.Thread(target=worker)
+            t.start()
+            t.join(timeout=0.5)
+            self.assertTrue(t.is_alive())  # blocked on flock
+            self.assertEqual(done, [])
+        t.join(timeout=5)
+        self.assertEqual(done, [True])
