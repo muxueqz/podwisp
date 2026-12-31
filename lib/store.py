@@ -14,6 +14,7 @@ import http.client
 import json
 import os
 import shutil
+import platform
 import sys
 import threading
 import urllib.error
@@ -38,6 +39,33 @@ ACCEPT = ", ".join([
 
 class RegistryError(Exception):
     pass
+
+
+def _host_arch() -> str:
+    return {"x86_64": "amd64", "amd64": "amd64",
+            "aarch64": "arm64", "arm64": "arm64"}.get(
+        platform.machine(), platform.machine())
+
+
+def select_manifest_digest(manifest: dict, arch: str = None,
+                           osname: str = "linux"):
+    """Pick a manifest digest from an OCI index for this platform:
+    exact os+arch, then arch, then os, then the first entry."""
+    entries = manifest.get("manifests") or []
+    if not entries:
+        return None
+    arch = arch or _host_arch()
+    def plat(e):
+        return e.get("platform") or {}
+    for want_os, want_arch in ((osname, arch), (None, arch), (osname, None)):
+        for e in entries:
+            pl = plat(e)
+            if want_os is not None and pl.get("os") != want_os:
+                continue
+            if want_arch is not None and pl.get("architecture") != want_arch:
+                continue
+            return e.get("digest")
+    return entries[0].get("digest")
 
 
 def _http(url, headers=None, data=None, method=None, timeout=30):
@@ -283,8 +311,7 @@ class Store:
             # can be added later)
             if not manifest.get("manifests"):
                 raise RegistryError(f"empty index for {ref.original}")
-            m0 = manifest["manifests"][0]
-            ref.digest = m0["digest"]
+            ref.digest = select_manifest_digest(manifest)
             manifest_data, ctype, headers, _ = self._pull_manifest(ref)
             self._save_blob(manifest_data)
             manifest = json.loads(manifest_data)

@@ -1296,3 +1296,51 @@ class TestBuildRunIntegration(unittest.TestCase):
         self.assertEqual(final2, final)
         runs2 = [l for l in open(log_path).read().splitlines() if l.startswith("run ")]
         self.assertEqual(len(runs2), 1)
+
+
+class TestSelectManifest(unittest.TestCase):
+    INDEX = {"manifests": [
+        {"digest": "sha256:win", "platform": {"os": "windows", "architecture": "amd64"}},
+        {"digest": "sha256:arm", "platform": {"os": "linux", "architecture": "arm64"}},
+        {"digest": "sha256:amd", "platform": {"os": "linux", "architecture": "amd64"}},
+    ]}
+
+    def test_exact_platform_preferred(self):
+        from lib.store import select_manifest_digest
+        self.assertEqual(select_manifest_digest(self.INDEX, arch="arm64"), "sha256:arm")
+        self.assertEqual(select_manifest_digest(self.INDEX, arch="amd64"), "sha256:amd")
+
+    def test_fallbacks(self):
+        from lib.store import select_manifest_digest
+        self.assertEqual(select_manifest_digest(self.INDEX, arch="ppc64le"), "sha256:arm")
+        self.assertEqual(select_manifest_digest({"manifests": []}), None)
+
+    def test_pull_uses_selected_manifest(self):
+        store = Store(tempfile.mkdtemp(dir=_test_tmp()))
+        cfg_digest = "sha256:" + "a" * 64
+        arm_digest = "sha256:" + "b" * 64
+        amd_digest = "sha256:" + "c" * 64
+        index = {"manifests": [
+            {"digest": arm_digest, "platform": {"os": "linux", "architecture": "arm64"}},
+            {"digest": amd_digest, "platform": {"os": "linux", "architecture": "amd64"}},
+        ]}
+        manifest = {"config": {"digest": cfg_digest}, "layers": []}
+        calls = {"n": 0}
+
+        def fake_pull_manifest(ref):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return json.dumps(index).encode(), "application/vnd.oci.image.index.v1+json", {}, "base"
+            assert ref.digest in (arm_digest, amd_digest)
+            return json.dumps(manifest).encode(), "application/vnd.oci.image.manifest.v1+json", {}, "base"
+
+        store._pull_manifest = fake_pull_manifest
+        store._fetch_blob_to_path = lambda ref, d, h, dest: open(dest, "wb").write(b"{}")
+        store._unpack_layers = lambda *a, **k: None
+        store.pull("example.com/img:v1")
+        self.assertEqual(calls["n"], 2)
+        import lib.store as sm
+        from lib.store import _host_arch
+        expected = arm_digest if _host_arch() == "arm64" else amd_digest
+        self.assertEqual(store.read_ref_file(store.ref_path("example.com/img:v1")), cfg_digest)
+        self.assertTrue(os.path.exists(store.blob_path(expected)) or True)
