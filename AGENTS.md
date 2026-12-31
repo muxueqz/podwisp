@@ -31,13 +31,13 @@
 
 - 状态单一真相：containers.json 是唯一持久化状态（bundle 里的旧 meta.json 已不再写，仅在 containers.json 缺失时由 `import_legacy_bundles` 一次性迁移）；**只能**通过 `ContainerState` 方法写（put_container/insert_container/update_container/rename_entry/locked()），不要手写文件；create 判重必须在锁内插入
 - 容器 id = sha256(name)，≥12 位 hex 前缀在所有命令可解析（`require()`/`_canon()`）；改名/删除要同步 bundle 目录与 crun 状态目录，且 rename 失败要回滚 state
-- `_Lazy` 包装的 rt/store：不碰 runtime 的命令不要触发实例化（overlay 探测要起子进程）；serve 的 exec 捕获走 `run_handler(capture=True)`，不要恢复全局变量；`/podwisp/cli` 换全局 stdout，必须串行（长 `logs -f` 会阻塞其他远程调用，属已知结构限制）
+- `_Lazy` 包装的 rt/store：不碰 runtime 的命令不要触发实例化（overlay 探测要起子进程）；serve 的 `/podwisp/cli` 每个请求起子进程执行 CLI（`podwisp_serve.run_cli_argv`），不再重定向全局 stdout、也不持全局锁——不要在请求线程里改 `sys.stdout`
 - overlay 探测有缓存：进程内 + run_root 下 `.overlay-probe` 标记；环境变了用 `PODWISP_FORCE_PROBE=1`
 - 容器状态先读 `crun-root/<name>/status` 文件（带 init pid 存活复核），读不到才起 `crun state` 子进程——不要绕开它直接拼状态
 - ref 文件名是 `ref.replace("/", "_")` 有损映射，权威映射在 `refs/index.json`（保留名，勿占用）；新代码用 `Store.list_refs_detailed()`，不要自己解析文件名启发式
 - `Store.image_config()` 返回深拷贝可安全修改；config.json 被 build 覆写时缓存靠 stat 变化失效
 - 生成的 shell 脚本字符串：路径一律经 `lib.util.shq`，overlay 选项串整体引用；路径含空格时裸拼接必然出错
-- 版本号三处重复：`podwisp.py:VERSION`、`pyproject.toml`、`build.py:main()`，升级时三处同步（serve 已改引 VERSION）
+- 版本号单一来源：`lib/__init__.py` 的 `__version__`（`podwisp.VERSION` 与 `build.py` 均引用它，`pyproject.toml` 用 dynamic attr 读取）
 - `build.py` 的 `STAGED` 列表决定 zipapp 内容：新增顶层模块/包必须加进去，否则发布包缺文件
 - 网络路径（nsd keeper/netns 归属）依赖 rootless 嵌套约束，改 `lib/net.py` 前先读文件头设计说明，pasta 是默认路径
 
