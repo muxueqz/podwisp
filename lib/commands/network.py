@@ -31,27 +31,20 @@ def cmd_network(rt: ContainerRuntime, store: Store, args):
         if sub == "create":
             # tolerate podman-style flags: network create [--label K=V]...
             # [--driver d] [--opt k=v] [--subnet CIDR] <name>
-            pos, skip_next = [], False
-            for a in rest[1:]:
-                if skip_next:
-                    skip_next = False
-                    continue
-                if a in ("--label", "--driver", "--opt"):
-                    skip_next = True
-                    continue
-                if a.startswith(("--label=", "--driver=", "--opt=", "--internal",
-                                 "--ipv6", "--disable-dns", "--ipam-driver=")):
-                    continue
-                if a == "--internal" or a.startswith("-"):
-                    skip_next = a not in ("--internal",)
-                    continue
-                pos.append(a)
+            _opts, pos = _parse_simple_flags(
+                "network", rest[1:],
+                value_opts=("label", "driver", "opt", "subnet",
+                            "ipam-driver", "gateway", "ip-range"),
+                multi_opts=("label", "opt"),
+                bool_opts=("internal", "ipv6", "disable-dns"),
+                ignore_unknown=True,
+                unknown_value_opts=("dns", "dns-search", "dns-option",
+                                    "route", "mac-address", "ip6",
+                                    "interface-name", "network-driver"))
             if not pos:
                 die("network create: name required")
             name = pos[-1]
-            subnet = None
-            if "--subnet" in rest:
-                subnet = rest[rest.index("--subnet") + 1]
+            subnet = _opt(_opts, "subnet")
             cfg = net.create_network(rt.run_root, name, subnet)
             print(cfg["name"])
         elif sub in ("ls", "list"):
@@ -132,20 +125,12 @@ def cmd_volume(rt: ContainerRuntime, store: Store, args):
     rest = args.rest or []
     if sub == "create":
         # tolerate podman-style flags: volume create [--label K=V]... [--driver d] <name>
-        names = []
-        skip_next = False
-        for a in rest[1:]:
-            if skip_next:
-                skip_next = False
-                continue
-            if a in ("--label", "--driver", "--opt"):
-                skip_next = True
-                continue
-            if a.startswith("--label=") or a.startswith("--driver=") or a.startswith("--opt="):
-                continue
-            if a.startswith("-"):
-                continue
-            names.append(a)
+        _opts, names = _parse_simple_flags(
+            "volume", rest[1:],
+            value_opts=("label", "driver", "opt"),
+            multi_opts=("label", "opt"),
+            ignore_unknown=True,
+            unknown_value_opts=("label-file",))
         if not names:
             die("volume create: name required")
         print(store.volume_create(names[-1]))

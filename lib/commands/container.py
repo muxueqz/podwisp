@@ -29,101 +29,58 @@ def _parse_network_opts(spec: str):
 
 
 def parse_run_args(argv: list) -> dict:
-    """Manually parse run/create flags (tolerant of podman/docker style)."""
+    """Parse run/create flags table-style. Options are parsed only up to
+    the image name; everything after the image belongs to the container
+    command (podman semantics), so container flags like `sh -e` work.
+    Unknown flags before the image are tolerated (compose passes many)."""
     args = {
         "detach": False, "rm": False, "name": None, "network": "host",
         "env": [], "mounts": [], "command": [], "workdir": None,
         "image_ref": None, "hostname": None, "pod": None, "ports": [],
         "labels": {}, "aliases": [],
     }
-    i = 0
-    while i < len(argv):
-        a = argv[i]
-        if a in ("-d", "--detach"):
-            args["detach"] = True
-        elif a == "--rm":
-            args["rm"] = True
-        elif a in ("--name",):
-            i += 1
-            args["name"] = argv[i]
-        elif a.startswith("--name="):
-            args["name"] = a.split("=", 1)[1]
-        elif a in ("--network", "--net"):
-            i += 1
-            # podman network mode may carry options: "<net>:alias=x" → net
-            args["network"], args["aliases"] = _parse_network_opts(argv[i])
-        elif a == "--network=host" or a == "--net=host":
-            args["network"] = "host"
-        elif a.startswith("--network=") or a.startswith("--net="):
-            args["network"], args["aliases"] = _parse_network_opts(
-                a.split("=", 1)[1])
-        elif a in ("--entrypoint",) and args["image_ref"] is None:
-            i += 1
-            args["entrypoint"] = argv[i]
-        elif a.startswith("--entrypoint=") and args["image_ref"] is None:
-            args["entrypoint"] = a.split("=", 1)[1]
-        elif a in ("--label",) and args["image_ref"] is None:
-            i += 1
-            k, _, v = argv[i].partition("=")
+    ordered = []
+    opts, pos = _parse_simple_flags(
+        "run", argv,
+        value_opts=("name", "network", "net", "entrypoint", "label",
+                    "mount", "v", "volume", "p", "publish", "e", "env",
+                    "w", "workdir", "hostname", "pod"),
+        bool_opts=("d", "detach", "rm", "it", "ti", "t", "i", "tty",
+                   "interactive"),
+        multi_opts=("label", "mount", "v", "volume", "p", "publish",
+                    "e", "env"),
+        stop_at_first_pos=True, ignore_unknown=True,
+        unknown_value_opts=("user", "memory", "cpus", "restart",
+                            "stop-signal", "stop-timeout", "health-cmd",
+                            "health-interval", "label-file"),
+        order=ordered)
+    args["detach"] = bool(_opt(opts, "d", "detach"))
+    args["rm"] = bool(opts.get("rm"))
+    args["name"] = _opt(opts, "name")
+    net_spec = _opt(opts, "network", "net")
+    if net_spec is not None:
+        args["network"], args["aliases"] = _parse_network_opts(net_spec)
+    entrypoint = _opt(opts, "entrypoint")
+    if entrypoint is not None:
+        args["entrypoint"] = entrypoint
+    for name, val in ordered:
+        if name == "label":
+            k, _, v = val.partition("=")
             args["labels"][k] = v
-        elif a.startswith("--label=") and args["image_ref"] is None:
-            k, _, v = a.split("=", 1)[1].partition("=")
-            args["labels"][k] = v
-        elif a in ("-e", "--env"):
-            i += 1
-            args["env"].append(argv[i])
-        elif a.startswith("--env="):
-            args["env"].append(a.split("=", 1)[1])
-        elif a == "--mount" and args["image_ref"] is None:
-            i += 1
-            args["mounts"].append(parse_mount_string(argv[i]))
-        elif a.startswith("--mount=") and args["image_ref"] is None:
-            args["mounts"].append(parse_mount_string(a.split("=", 1)[1]))
-        elif a in ("-v", "--volume"):
-            i += 1
-            args["mounts"].append(parse_mount(argv[i]))
-        elif a.startswith("--volume="):
-            args["mounts"].append(parse_mount(a.split("=", 1)[1]))
-        elif a in ("-p", "--publish") and args["image_ref"] is None:
-            i += 1
-            args.setdefault("ports", []).append(argv[i])
-        elif a.startswith("--publish=") and args["image_ref"] is None:
-            args.setdefault("ports", []).append(a.split("=", 1)[1])
-        elif a in ("-w", "--workdir"):
-            i += 1
-            args["workdir"] = argv[i]
-        elif a.startswith("--workdir="):
-            args["workdir"] = a.split("=", 1)[1]
-        elif a == "--hostname":
-            i += 1
-            args["hostname"] = argv[i]
-        elif a == "--pod":
-            i += 1
-            args["pod"] = argv[i]  # accepted and ignored (docs/contract.md)
-        elif a in ("-it", "-ti", "-t", "-i", "--tty", "--interactive"):
-            pass  # accepted and ignored
-        elif a in ("--rm=",):
-            pass
-        elif a.startswith("-") and a != "--":
-            # Unknown flag: skipped before the image (consuming its value if
-            # any); after the image, short flags belong to the container
-            # command (e.g. sh's -c)
-            if args["image_ref"] is None:
-                if a in ("--entrypoint", "--user", "--memory", "--cpus",
-                         "--restart", "--stop-signal", "--stop-timeout",
-                         "--health-cmd", "--health-interval", "--label-file"):
-                    i += 1
-            else:
-                args["command"].append(a)
-        elif a == "--":
-            args["command"].extend(argv[i + 1:])
-            break
-        else:
-            if args["image_ref"] is None:
-                args["image_ref"] = a
-            else:
-                args["command"].append(a)
-        i += 1
+        elif name in ("e", "env"):
+            args["env"].append(val)
+        elif name == "mount":
+            args["mounts"].append(parse_mount_string(val))
+        elif name in ("v", "volume"):
+            args["mounts"].append(parse_mount(val))
+        elif name in ("p", "publish"):
+            args["ports"].append(val)
+    args["workdir"] = _opt(opts, "w", "workdir")
+    args["hostname"] = _opt(opts, "hostname")
+    args["pod"] = _opt(opts, "pod")
+    if pos:
+        args["image_ref"] = pos[0]
+        args["command"] = pos[1:]
     if args["name"] is None and args["image_ref"]:
         import re
         base = re.split("[/:]", args["image_ref"])[-1] or "podwisp"

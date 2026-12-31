@@ -1623,3 +1623,70 @@ class TestLogsStreaming(unittest.TestCase):
         self.assertEqual(len(lines), 201)
         self.assertEqual(lines[-1], "2026-01-01T00:01:00+00:00 last-no-newline")
         self.assertTrue(lines[0].endswith("line0"))
+
+
+class TestParseRunArgsTable(unittest.TestCase):
+    def test_flags_after_image_are_command(self):
+        r = podwisp.parse_run_args(["alpine", "sh", "-e"])
+        self.assertEqual(r["image_ref"], "alpine")
+        self.assertEqual(r["command"], ["sh", "-e"])
+        self.assertEqual(r["env"], [])
+        r = podwisp.parse_run_args(
+            ["alpine", "sh", "-c", "echo", "-w", "/x"])
+        self.assertEqual(r["command"], ["sh", "-c", "echo", "-w", "/x"])
+        self.assertIsNone(r["workdir"])
+
+    def test_unknown_value_flags_skipped_before_image(self):
+        r = podwisp.parse_run_args(
+            ["--user", "root", "--memory", "1g", "--foo=bar", "-d",
+             "--name", "web", "alpine", "true"])
+        self.assertEqual(r["image_ref"], "alpine")
+        self.assertEqual(r["command"], ["true"])
+        self.assertEqual(r["name"], "web")
+        self.assertTrue(r["detach"])
+
+    def test_known_forms_and_repeats(self):
+        r = podwisp.parse_run_args([
+            "-d", "--rm", "--name=web", "--network", "demo:alias=a,alias=b",
+            "-e", "A=1", "--env=B=2", "-v", "/h:/c:ro", "--volume", "vol:/data",
+            "--mount", "type=bind,source=/s,target=/t,readonly",
+            "--label", "k=v", "-p", "8080:80", "-w", "/app", "--hostname",
+            "h", "--pod", "p", "alpine", "sleep", "5"])
+        self.assertTrue(r["detach"] and r["rm"])
+        self.assertEqual(r["name"], "web")
+        self.assertEqual((r["network"], r["aliases"]), ("demo", ["a", "b"]))
+        self.assertEqual(r["env"], ["A=1", "B=2"])
+        self.assertEqual(len(r["mounts"]), 3)
+        self.assertEqual(r["mounts"][2]["destination"], "/t")
+        self.assertEqual(r["labels"], {"k": "v"})
+        self.assertEqual(r["ports"], ["8080:80"])
+        self.assertEqual(r["workdir"], "/app")
+        self.assertEqual(r["hostname"], "h")
+        self.assertEqual(r["pod"], "p")
+        self.assertEqual(r["command"], ["sleep", "5"])
+
+    def test_double_dash_then_image(self):
+        r = podwisp.parse_run_args(["--", "alpine", "echo", "hi"])
+        self.assertEqual(r["image_ref"], "alpine")
+        self.assertEqual(r["command"], ["echo", "hi"])
+
+    def test_network_volume_create_tolerate_flags(self):
+        import subprocess
+        import sys
+        env = dict(os.environ)
+        env["HOME"] = _test_tmp()
+        env["XDG_RUNTIME_DIR"] = _test_tmp()
+        def cli(*a):
+            return subprocess.run([sys.executable, "podwisp.py", *a],
+                                  capture_output=True, text=True, env=env, timeout=60)
+        r = cli("network", "create", "--label", "k=v", "--dns", "8.8.8.8",
+                "--subnet", "10.22.0.0/24", "mynet")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("mynet", r.stdout)
+        r = cli("network", "inspect", "mynet")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("10.22.0.0/24", r.stdout)
+        r = cli("volume", "create", "--label", "a=b", "--driver", "local",
+                "myvol")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("myvol", r.stdout)

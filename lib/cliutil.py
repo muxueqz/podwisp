@@ -84,7 +84,7 @@ def die_usage(cmd, msg):
     sys.exit(125)
 
 
-def _parse_simple_flags(cmd, rest, value_opts=(), bool_opts=(), multi_opts=(), stop_at_first_pos=False, ignore_unknown=False):
+def _parse_simple_flags(cmd, rest, value_opts=(), bool_opts=(), multi_opts=(), stop_at_first_pos=False, ignore_unknown=False, unknown_value_opts=(), order=None):
     """Shared tolerant flag parsing for simple podman-style commands.
 
     value_opts/bool_opts: option names without dashes ("t", "time").
@@ -99,6 +99,8 @@ def _parse_simple_flags(cmd, rest, value_opts=(), bool_opts=(), multi_opts=(), s
             opts.setdefault(name, []).append(val)
         else:
             opts[name] = val
+        if order is not None:
+            order.append((name, val))
 
     i = 0
     while i < len(rest):
@@ -118,7 +120,8 @@ def _parse_simple_flags(cmd, rest, value_opts=(), bool_opts=(), multi_opts=(), s
             elif name in bool_opts and not eq:
                 opts[name] = True
             elif ignore_unknown:
-                pass  # tolerant mode (build): skip token, value flows on
+                if name in unknown_value_opts and not eq and i + 1 < len(rest):
+                    i += 1  # skip the unknown option's value too
             else:
                 die_usage(cmd, f"Unknown option: {a}")
         elif a.startswith("-") and a != "-":
