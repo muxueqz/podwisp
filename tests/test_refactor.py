@@ -1146,3 +1146,48 @@ class TestCreateImageFromTar(unittest.TestCase):
             self.assertEqual(f.read(), "hi")
         leftovers = [d for d in os.listdir(store.images) if ".tmp." in d]
         self.assertEqual(leftovers, [])
+
+
+class TestBuildMetadataOnly(unittest.TestCase):
+    def _builder(self, tmp):
+        from lib.build import PythonBuilder
+        store = Store(tmp)
+        src = os.path.join(tmp, "base-rootfs"); os.makedirs(src)
+        base_id = store.create_image(src, {"Env": ["PATH=/bin"]})
+        store.write_ref("base:latest", base_id)
+        return PythonBuilder(object(), store), store, base_id
+
+    def test_env_only_build_does_not_mutate_base(self):
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        builder, store, base_id = self._builder(tmp)
+        ctx = os.path.join(tmp, "ctx"); os.makedirs(ctx)
+        df = os.path.join(ctx, "Dockerfile")
+        with open(df, "w") as f:
+            f.write("FROM base:latest\nENV FOO=bar\nCMD [\"sh\"]\n")
+        final = builder.build(ctx, df, tag="app:latest")
+        self.assertNotEqual(final, base_id)
+        self.assertEqual(store.image_config(base_id)["config"]["Env"], ["PATH=/bin"])
+        final_cfg = store.image_config(final)["config"]
+        self.assertIn("FOO=bar", final_cfg["Env"])
+        self.assertEqual(final_cfg["Cmd"], ["sh"])
+        # rebuild is a cache hit with the same id, base still untouched
+        final2 = builder.build(ctx, df, tag="app:latest")
+        self.assertEqual(final2, final)
+        self.assertEqual(store.image_config(base_id)["config"]["Env"], ["PATH=/bin"])
+
+    def test_copy_build_reuses_staged_rootfs(self):
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        builder, store, base_id = self._builder(tmp)
+        ctx = os.path.join(tmp, "ctx"); os.makedirs(ctx)
+        with open(os.path.join(ctx, "hello.txt"), "w") as f:
+            f.write("copied")
+        df = os.path.join(ctx, "Dockerfile")
+        with open(df, "w") as f:
+            f.write("FROM base:latest\nCOPY hello.txt /hello.txt\nENV BAZ=1\n")
+        final = builder.build(ctx, df)
+        rootfs = os.path.join(store.image_dir(final), "rootfs")
+        with open(os.path.join(rootfs, "hello.txt")) as f:
+            self.assertEqual(f.read(), "copied")
+        self.assertIn("BAZ=1", store.image_config(final)["config"]["Env"])
+        leftovers = [d for d in os.listdir(store.images) if ".tmp." in d]
+        self.assertEqual(leftovers, [])

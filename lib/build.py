@@ -238,17 +238,31 @@ class PythonBuilder:
                 st["cached_dir"] = self._image_dir(st["key"])
                 st["cached"] = os.path.isdir(
                     os.path.join(st["cached_dir"], "rootfs"))
+            if instr in ("ENV", "CMD", "ENTRYPOINT", "WORKDIR", "USER",
+                         "LABEL", "EXPOSE") and st.get("key") \
+                    and st["id"] != st["key"]:
+                # Metadata-only step: advance to the cache-key image first
+                # (reflink-copying the parent rootfs there) so the final
+                # config rewrite never lands on the base image. On a cache
+                # hit _commit is an early return, no copy happens.
+                self._commit(st["key"], st["rootfs"], st["cfg"])
+                st["id"] = st["key"]
+                st["rootfs"] = self._image_dir(st["id"]) + "/rootfs"
             if instr in ("RUN", "COPY", "ADD"):
                 handler(self, st, argstr, context_dir, heredocs)
             else:
                 handler(self, st, argstr, context_dir)
 
-        # Commit the final image
+        # Commit the final image. RUN/COPY steps build straight into the
+        # cache-key dir and metadata steps advance st["id"] to it above,
+        # so this is a cheap hit; the config rewrite (steps only stage
+        # rootfs) must never touch a base image we did not commit.
         final_id = self._commit(st["id"], st["rootfs"], st["cfg"])
-        with open(os.path.join(self._image_dir(final_id), "config.json"), "w") as f:
-            # Keep the registry image shape (guards against internal images
-            # written directly by RUN missing the wrapper)
-            json.dump({"config": st["cfg"]}, f)
+        if final_id != st.get("base_id"):
+            from lib.util import atomic_write_bytes
+            atomic_write_bytes(
+                os.path.join(self._image_dir(final_id), "config.json"),
+                json.dumps({"config": st["cfg"]}).encode())
         if tag:
             self.store.write_ref(tag, final_id)
         return final_id
@@ -268,6 +282,7 @@ class PythonBuilder:
         else:
             st["id"] = self.store.resolve(base)
         st["rootfs"] = self._image_dir(st["id"]) + "/rootfs"
+        st["base_id"] = st["id"]
         # Read the base image config as the starting values
         st["cfg"] = self.store.image_config(st["id"]).get("config", {}) or {}
         if stage_alias:
