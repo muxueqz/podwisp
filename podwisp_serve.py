@@ -40,7 +40,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from lib import engine  # noqa: E402
 from podwisp import VERSION  # noqa: E402
 from lib.runtime import ContainerRuntime, NoSuchContainerError, RuntimeError_  # noqa: E402
-from lib.store import RegistryError, Store  # noqa: E402
+from lib.store import Store  # noqa: E402
 
 API_VERSION = "1.41"
 

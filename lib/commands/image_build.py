@@ -1,7 +1,6 @@
 """Image build command (Dockerfile build via lib.build)."""
 
 import os
-import sys
 
 from lib.cliutil import _opt, _parse_simple_flags, die, die_error
 from lib.runtime import ContainerRuntime

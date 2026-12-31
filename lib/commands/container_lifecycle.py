@@ -2,13 +2,12 @@
 
 import argparse
 import os
-import sys
 
 from lib import engine
 from lib.cliutil import (
     _for_each_name, _normalize_signal, _opt, _parse_simple_flags,
-    _parse_timeout, die, die_error, die_usage, group_sub, no_such_container)
-from lib.runtime import ContainerRuntime, RuntimeError_
+    _parse_timeout, die_usage, group_sub)
+from lib.runtime import ContainerRuntime
 from lib.store import Store
 
 

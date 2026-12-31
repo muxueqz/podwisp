@@ -4,7 +4,7 @@ group-subcommand dispatch, simple flag parsing, help/usage tables."""
 import sys
 
 from lib import engine
-from lib.runtime import NoSuchContainerError, RuntimeError_, no_such_container_msg
+from lib.runtime import NoSuchContainerError, no_such_container_msg
 
 
 def _tables():

@@ -4,16 +4,14 @@ import argparse
 import json
 import os
 import re
-import subprocess
 import sys
 from datetime import datetime
 
 from lib import engine
 from lib.cliutil import (
-    _opt, _parse_simple_flags, die, die_usage, group_sub, no_such_container,
-    rel_time)
+    _opt, _parse_simple_flags, die, die_usage, no_such_container, rel_time)
 from lib.commands.exec import cmd_exec
-from lib.runtime import ContainerRuntime, RuntimeError_
+from lib.runtime import ContainerRuntime
 from lib.store import Store
 from lib.util import read_tail_lines
 

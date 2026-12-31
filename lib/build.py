@@ -26,7 +26,7 @@ import shutil
 import subprocess
 import sys
 
-from lib.runtime import RuntimeError_, copy_host_resolv
+from lib.runtime import copy_host_resolv
 from lib.util import copy_tree_fast
 
 

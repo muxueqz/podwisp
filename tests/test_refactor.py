@@ -2036,3 +2036,36 @@ class TestSplitRegressionPaths(unittest.TestCase):
             with contextlib.redirect_stderr(err):
                 netops.setup_create_network(rt, "web", "sha256:x", bundle, args)
             self.assertEqual(args["network"], "host")
+
+
+class TestNoUnusedImports(unittest.TestCase):
+    """Guard against leftovers after module/package splits (re-export
+    facades and __init__ packages are exempt)."""
+    FACADES = {"lib/commands/container.py", "lib/commands/image.py"}
+
+    def test_no_unused_top_level_imports(self):
+        import ast as _ast
+        import glob as _glob
+        bad = {}
+        for f in sorted(_glob.glob("lib/**/*.py", recursive=True)):
+            if "__pycache__" in f or f in self.FACADES:
+                continue
+            if f.endswith("__init__.py"):
+                continue
+            with open(f) as fh:
+                tree = _ast.parse(fh.read())
+            imported = {}
+            for n in tree.body:
+                if isinstance(n, _ast.Import):
+                    for a in n.names:
+                        imported[(a.asname or a.name.split(".")[0])] = a.name
+                elif isinstance(n, _ast.ImportFrom):
+                    for a in n.names:
+                        if a.name != "*":
+                            imported[a.asname or a.name] = a.name
+            used = {n.id for n in _ast.walk(tree)
+                    if isinstance(n, _ast.Name) and isinstance(n.ctx, _ast.Load)}
+            unused = sorted(k for k in imported if k not in used)
+            if unused:
+                bad[f] = unused
+        self.assertEqual(bad, {})

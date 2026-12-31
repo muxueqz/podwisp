@@ -1,8 +1,5 @@
 """CLI `exec` command (delegates execution to lib.runtime)."""
 
-import argparse
-import sys
-
 from lib.cliutil import _opt, _parse_simple_flags, die_error
 from lib.runtime import ContainerRuntime
 from lib.store import Store

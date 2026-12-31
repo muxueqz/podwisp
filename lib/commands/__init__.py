@@ -7,7 +7,7 @@ COMMANDS excludes long-running `serve` (handled directly in podwisp.main).
 import json
 
 from lib import __version__ as VERSION
-from lib.cliutil import _opt, _parse_simple_flags, die_usage, no_such_container
+from lib.cliutil import _opt, _parse_simple_flags
 from lib.commands.auth import cmd_login, cmd_logout, cmd_search
 from lib.commands.container import (
     _tmpl_eval, cmd_container, cmd_cp, cmd_exec, cmd_inspect, cmd_kill,

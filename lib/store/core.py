@@ -15,7 +15,6 @@ import uuid
 from lib.util import atomic_write_bytes, copy_tree_fast
 
 from . import registry, tarstream
-from .errors import RegistryError
 from .reference import Reference
 
 

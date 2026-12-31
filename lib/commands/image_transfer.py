@@ -1,12 +1,10 @@
 """Image transfer commands: save/load/export/import/commit + tar helpers."""
 
-import argparse
 import hashlib
 import json
 import os
-import sys
 
-from lib.cliutil import _opt, _parse_simple_flags, die, die_error, \
+from lib.cliutil import _opt, _parse_simple_flags, die_error, \
     die_usage, no_such_container
 from lib.runtime import ContainerRuntime
 from lib.store import Store

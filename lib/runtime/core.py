@@ -8,7 +8,7 @@ from lib import net
 from lib.state import ContainerState
 from lib.store import Store
 
-from .common import NoSuchContainerError, RuntimeError_, no_such_container_msg
+from .common import NoSuchContainerError, RuntimeError_
 from .exec import ExecMixin
 from .lifecycle import LifecycleMixin
 

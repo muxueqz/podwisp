@@ -1,11 +1,8 @@
 """Container filesystem commands: cp (and path mapping helpers)."""
 
 import os
-import shutil
-import sys
 
-from lib.cliutil import _parse_simple_flags, die, die_error, die_usage, \
-    no_such_container
+from lib.cliutil import die, die_usage, no_such_container
 from lib.runtime import ContainerRuntime
 from lib.store import Store
 
