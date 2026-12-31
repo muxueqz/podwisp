@@ -1,16 +1,21 @@
-"""podwisp 构建层：Python 默认后端——Dockerfile 解释器。
+"""podwisp build layer: Python default backend — a Dockerfile interpreter.
 
-原理（Buildah 简化版）：
-- FROM 解析基础镜像；RUN 在 crun 容器中执行（rootfs 为可写副本，无需 overlay）；
-  COPY/ADD 直接写入 rootfs；ENV/CMD 等只改 image config。
-- 缓存：cache_key = sha256(父 image_id + 指令原文)；命中即跳过。
-- 多阶段：FROM ... AS name 记入 stages；COPY --from=name 从对应 rootfs 复制。
-- 产物为 podwisp 内部镜像（images/<id>/rootfs + config.json），
-  不生成 OCI layer tar（不支持 push）。
+How it works (a simplified Buildah):
+- FROM resolves the base image; RUN executes inside a crun container (the
+  rootfs is a writable copy, no overlay needed); COPY/ADD write into the
+  rootfs directly; ENV/CMD etc. only modify the image config.
+- Cache: cache_key = sha256(parent image_id + instruction text); a hit skips
+  the step.
+- Multi-stage: FROM ... AS name is recorded in stages; COPY --from=name
+  copies from the corresponding rootfs.
+- The product is a podwisp-internal image (images/<id>/rootfs + config.json);
+  no OCI layer tar is produced (push unsupported).
 
-ARG 语义：全局/阶段内 ARG 默认值 + CLI --build-arg 覆盖；FROM 支持 ${VAR}/$VAR
-展开；ARG 值以环境变量形式暴露给 RUN。RUN --mount 的挂载标志会被剥离执行
-（不支持缓存挂载，仅损失缓存层）。仍不支持：heredoc、${VAR:-默认} 运算。
+ARG semantics: global/per-stage ARG defaults + CLI --build-arg override; FROM
+supports ${VAR}/$VAR/${VAR:-def}/${VAR-def} expansion; ARG values are exposed
+to RUN as environment variables. RUN --mount flags are stripped before
+running (cache mounts unsupported, only the cache layer is lost). BuildKit
+heredocs (RUN/COPY <<EOF) are supported and participate in the cache key.
 """
 
 import hashlib
@@ -93,7 +98,7 @@ def expand_vars(text: str, variables: dict) -> str:
 
 
 def parse_arg(argstr: str):
-    """`NAME` / `NAME=default` -> (name, default)；无默认值时 default 为 None。"""
+    """`NAME` / `NAME=default` -> (name, default); default is None when absent."""
     argstr = argstr.strip()
     if "=" in argstr:
         name, _, default = argstr.partition("=")
@@ -115,7 +120,7 @@ class PythonBuilder:
         self.store = store
         self.stages = {}  # name -> image_id
 
-    # ---------- 工具 ----------
+    # ---------- Helpers ----------
 
     @staticmethod
     def _cache_key(parent_id: str, instruction: str) -> str:
@@ -126,16 +131,16 @@ class PythonBuilder:
         return self.store.image_dir(image_id)
 
     def _commit(self, cache_key: str, rootfs_src: str, config: dict) -> str:
-        """把 rootfs 与 config 提交为新内部镜像，返回 image_id。"""
+        """Commit a rootfs + config as a new internal image; returns image_id."""
         img_dir = self._image_dir(cache_key)
         if os.path.isdir(os.path.join(img_dir, "rootfs")):
-            return cache_key  # 缓存命中
+            return cache_key  # cache hit
         tmp = img_dir + ".tmp." + str(os.getpid())
         os.makedirs(tmp, exist_ok=True)
         shutil.copytree(rootfs_src, os.path.join(tmp, "rootfs"),
                         symlinks=True, dirs_exist_ok=True)
         with open(os.path.join(tmp, "config.json"), "w") as f:
-            # 与 registry 拉取的镜像同格式：{"config": {...}}
+            # Same shape as registry-pulled images: {"config": {...}}
             json.dump({"config": config}, f)
         with open(os.path.join(tmp, "manifest.json"), "w") as f:
             json.dump({"podwispBuilt": True}, f)
@@ -143,8 +148,9 @@ class PythonBuilder:
         return cache_key
 
     def _run_in_container(self, rootfs: str, command: list, env: list):
-        """在 crun 容器内执行 RUN 命令（rootfs 为直接可写副本）。"""
-        copy_host_resolv(rootfs)  # apk/pip 等 RUN 步骤需要可用 DNS
+        """Run a RUN instruction inside a crun container (the rootfs is a
+        writable copy)."""
+        copy_host_resolv(rootfs)  # apk/pip etc. RUN steps need working DNS
         bundle = rootfs + ".bundle"
         os.makedirs(bundle, exist_ok=True)
         spec = {
@@ -169,12 +175,12 @@ class PythonBuilder:
         ret = subprocess.run(["unshare", "--user", "--map-root-user", "--mount",
                               "--", "sh", "-c", inner])
         if ret.returncode != 0:
-            # 失败时不留脏缓存：删除整个工作目录
+            # No dirty cache left behind on failure: drop the work dir
             shutil.rmtree(rootfs + ".bundle", ignore_errors=True)
             shutil.rmtree(rootfs, ignore_errors=True)
             raise BuildError(f"RUN failed (rc={ret.returncode}): {command}")
 
-    # ---------- 主流程 ----------
+    # ---------- Main flow ----------
 
     def build(self, context_dir: str, dockerfile: str, tag: str = None,
               target: str = None, build_args: dict = None) -> str:
@@ -217,10 +223,10 @@ class PythonBuilder:
                 raise BuildError(f"target stage not found: {target}")
             instructions = instructions[start:end]
         context_dir = os.path.abspath(context_dir)
-        st = {"id": None, "rootfs": None, "cfg": {},   # 构建状态（镜像/根文件系统/配置）
+        st = {"id": None, "rootfs": None, "cfg": {},   # build state (image/rootfs/config)
               "cached": False, "cached_dir": None,
               "args": dict(self.base_args)}
-        self.stages = {}     # 每次构建重置
+        self.stages = {}     # reset per build
 
         for instr, argstr, heredocs in instructions:
             handler = self.INSTR_HANDLERS.get(instr)
@@ -248,10 +254,11 @@ class PythonBuilder:
             else:
                 handler(self, st, argstr, context_dir)
 
-        # 提交最终镜像
+        # Commit the final image
         final_id = self._commit(st["id"], st["rootfs"], st["cfg"])
         with open(os.path.join(self._image_dir(final_id), "config.json"), "w") as f:
-            # 保持 registry 镜像格式（防止 RUN 直接写入的内部镜像缺包装）
+            # Keep the registry image shape (guards against internal images
+            # written directly by RUN missing the wrapper)
             json.dump({"config": st["cfg"]}, f)
         if tag:
             ref_file = os.path.join(self.store.refs, tag.replace("/", "_"))
@@ -259,7 +266,7 @@ class PythonBuilder:
                 f.write(final_id)
         return final_id
 
-    # ---------- 指令 handler（dict 分发） ----------
+    # ---------- Instruction handlers (dict dispatch) ----------
 
     def _step_from(self, st: dict, argstr: str, context_dir: str):
         argstr = expand_vars(argstr, self.base_args)
@@ -270,19 +277,19 @@ class PythonBuilder:
             if p.upper() == "AS" and i + 1 < len(parts):
                 stage_alias = parts[i + 1]
         if base in self.stages:
-            st["id"] = self.stages[base]  # stage 引用
+            st["id"] = self.stages[base]  # stage reference
         else:
             st["id"] = self.store.resolve(base)
         st["rootfs"] = self._image_dir(st["id"]) + "/rootfs"
-        # 读取基础镜像 config 作为初始值
+        # Read the base image config as the starting values
         st["cfg"] = self.store.image_config(st["id"]).get("config", {}) or {}
         if stage_alias:
             self.stages[stage_alias] = st["id"]
-        # 新阶段：阶段内 ARG 从 全局默认 + CLI 值 起步
+        # New stage: per-stage ARGs start from global defaults + CLI values
         st["args"] = dict(self.base_args)
 
     def _step_arg(self, st: dict, argstr: str, context_dir: str):
-        """阶段内 ARG：CLI --build-arg > 阶段默认值 > 继承的全局值。"""
+        """Per-stage ARG: CLI --build-arg > stage default > inherited global."""
         name, default = parse_arg(argstr)
         if name in self.cli_args:
             st["args"][name] = self.cli_args[name]
@@ -380,7 +387,7 @@ class PythonBuilder:
         cfg = st["cfg"]
         vars_ = dict(st.get("args") or {})
         if "=" in argstr:
-            # Docker 风格 ENV K=V [K2=V2 ...]（无空格键值对）
+            # Docker-style ENV K=V [K2=V2 ...] (space-free key=value pairs)
             for kv in argstr.split():
                 cfg["Env"] = (cfg.get("Env") or []) + [expand_vars(kv, vars_)]
         else:
@@ -411,9 +418,9 @@ class PythonBuilder:
         st["cfg"].setdefault("ExposedPorts", {})[f"{argstr}/tcp"] = {}
 
     def _step_skip(self, st: dict, argstr: str, context_dir: str):
-        pass  # VOLUME/HEALTHCHECK/SHELL：暂不支持
+        pass  # VOLUME/HEALTHCHECK/SHELL: not supported yet
 
-    # 指令 -> handler 分发表（COPY 与 ADD 同义）
+    # Instruction -> handler dispatch table (COPY and ADD are synonyms)
     INSTR_HANDLERS = {
         "FROM": _step_from,
         "ARG": _step_arg,

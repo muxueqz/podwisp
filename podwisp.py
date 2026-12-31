@@ -75,7 +75,7 @@ def load_config():
 
 
 def _parse_network_opts(spec: str):
-    """'<net>:alias=a,b' -> (net, [a, b]);compose 的服务别名经此捕获。"""
+    """'<net>:alias=a,b' -> (net, [a, b]); captures compose service aliases."""
     netname, sep, opts = spec.partition(":")
     aliases = []
     if sep:
@@ -356,7 +356,7 @@ def cmd_inspect(rt: ContainerRuntime, store: Store, args):
         elif a.startswith("--type="):
             typ = a.split("=", 1)[1]
         elif a in ("-t", "--type"):
-            # podman-compose 形式：inspect -t image -f {{.Id}} <name>
+            # podman-compose form: inspect -t image -f {{.Id}} <name>
             i += 1
             typ = rest[i]
         elif a.startswith("-t"):
@@ -496,12 +496,14 @@ def cmd_images(rt: ContainerRuntime, store: Store, args):
             die_usage("images", f"Unknown option: {a}")
         i += 1
     def parse_ref_display(fn):
-        """ref 文件名 -> (repository, tag 显示)。
+        """ref filename -> (repository, tag display).
 
-        文件名 = 原始引用.replace("/", "_")(斜杠信息已丢失):digest 引用先按
-        "@" 分离;tag 按最后一个 ":" 切;"/" 的还原仅在首段呈 registry 形态
-        (含 "." 或 ":")时进行,避免 speaking-app_api 这类本名含 "_" 的引用
-        被误拆。digest 在 TAG 列截断显示。
+        The filename = the original ref with "/" replaced by "_" (the slash
+        info is lost): digest refs split at "@" first; the tag splits at the
+        last ":"; "/" is restored only when the first segment looks like a
+        registry (contains "." or ":") so refs like speaking-app_api whose
+        name contains "_" are not mis-split. Digests are truncated in the
+        TAG column.
         """
         body, at, digest = fn.partition("@")
         repo_file, sep, tag = body.rpartition(":")
@@ -560,9 +562,10 @@ def cmd_images(rt: ContainerRuntime, store: Store, args):
 def cmd_rmi(rt: ContainerRuntime, store: Store, args):
     """podman rmi subset: untag refs, delete image dir when last ref.
 
-    -f 允许删除被非运行容器占用的镜像;running 容器的 overlay lowerdir
-    直指镜像 rootfs,即使 -f 也拒绝(避免破坏在跑栈)。blobs/ 为共享层池,
-    不随镜像删除。
+    -f allows removing an image occupied by non-running containers; running
+    containers' overlay lowerdir points straight into the image rootfs, so
+    removal is refused even with -f (protects the running stack). blobs/ is
+    the shared layer pool and is kept on image deletion.
     """
     import shutil as _shutil
     rest = args.rest
@@ -585,8 +588,9 @@ def cmd_rmi(rt: ContainerRuntime, store: Store, args):
     used = {}
     for cname, meta in rt.list().items():
         used.setdefault(meta.get("image"), []).append(cname)
-    # 防御:containers.json 可能与实际运行态脱节(如被外部清空),bundle
-    # 目录的 meta.json 记录了每个容器的镜像,一并纳入占用表
+    # Defense: containers.json can drift from the real running state (e.g.
+    # wiped externally); each bundle's meta.json records the container's
+    # image — include it in the in-use table too
     if os.path.isdir(rt.bundles):
         for fname in os.listdir(rt.bundles):
             mpath = os.path.join(rt.bundles, fname, "meta.json")
@@ -610,7 +614,8 @@ def cmd_rmi(rt: ContainerRuntime, store: Store, args):
         return out
 
     def check_not_in_use(img_id):
-        """podman 语义:失败的 rmi 不改动任何状态,检查须在 untag 前。"""
+        """podman semantics: a failed rmi changes no state; validate before
+        any untag."""
         using = sorted(set(used.get(img_id) or []))
         running = [c for c in using if rt.status(c) == "running"]
         if running:
@@ -640,8 +645,8 @@ def cmd_rmi(rt: ContainerRuntime, store: Store, args):
                 die(f"no such image: {ref}")
             img_id = "sha256:" + hexpart
         check_not_in_use(img_id)
-        # id 形式(rmi <id>)会连同其余 tag 一起 untag;tag 形式仅当无其他
-        # ref 指向同一 id 时才删除镜像目录
+        # The id form (rmi <id>) untags all remaining refs together; the tag
+        # form deletes the image dir only when no other ref points at the id
         if os.path.isfile(ref_file):
             os.unlink(ref_file)
             print(f"Untagged: {ref}")
@@ -854,7 +859,8 @@ def cmd_network(rt: ContainerRuntime, store: Store, args):
                 die(f"no such network: {rest[1]}")
             del nets[rest[1]]
             net.save_networks(rt.run_root, nets)
-            # 共享 netns 回退:随网络删除停掉其 aardvark keeper(释放 netns)
+            # Shared-netns fallback: stop the network's aardvark keeper on
+            # network deletion (releases the netns)
             import signal as _signal
             pid_file = os.path.join(rt.run_root, "netns",
                                     f"net-{rest[1]}", "aardvark.pid")
@@ -1016,7 +1022,7 @@ def cmd_volume(rt: ContainerRuntime, store: Store, args):
 
 
 def cmd_tag(rt: ContainerRuntime, store: Store, args):
-    """podman tag:给已有镜像追加引用。"""
+    """podman tag: add references to an existing image."""
     refs = [a for a in args.rest if not (a.startswith("-") and a != "--")]
     if len(refs) < 2:
         die_usage("tag", "tag <image> <new-ref>...")
@@ -1103,7 +1109,8 @@ _CONTAINER_DELEGATE = {"ls": "ps", "ps": "ps"}
 
 
 def cmd_container(rt: ContainerRuntime, store: Store, args):
-    """podman container 组:委托同名顶层命令;prune 清理非运行容器。"""
+    """podman container group: delegate to the same-named top-level command;
+    prune cleans up non-running containers."""
     sub = group_sub(args)
     rest = (args.rest or [])[1:]
     if sub == "prune":
@@ -1121,11 +1128,12 @@ def cmd_container(rt: ContainerRuntime, store: Store, args):
 
 def _resolve_container_path(rt: ContainerRuntime, store: Store, name: str,
                             cpath: str, create: bool = False):
-    """cp 专用:容器路径 -> 宿主路径。
+    """cp-specific: container path -> host path.
 
-    优先级:bind mount 目标前缀(直接落到宿主源目录)> upper 可写层
-    (运行中容器的实时改动)> 镜像 rootfs(未改动的底层文件)。
-    create=True 时为 cp-IN 目标:优先 mount,否则 upper 内创建。
+    Priority: bind-mount destination prefix (lands directly in the host
+    source dir) > the upper writable layer (a running container's live
+    changes) > the image rootfs (unmodified lower files). With create=True
+    this is a cp-IN destination: prefer the mount, else create inside upper.
     """
     meta = rt.get(name)
     if not meta:
@@ -1150,7 +1158,8 @@ def _resolve_container_path(rt: ContainerRuntime, store: Store, name: str,
 
 
 def _copy_tree(src: str, dst: str):
-    """podman cp 语义:dst 已存在且为目录 → 拷入 dst/ basename。"""
+    """podman cp semantics: when dst exists and is a directory, copy into
+    dst/<basename>."""
     import shutil as _shutil
     target = dst
     if os.path.isdir(dst):
@@ -1238,7 +1247,8 @@ def cmd_system(rt: ContainerRuntime, store: Store, args):
             rt.delete(name)
             print(f"Deleted container: {name}")
         used = {meta.get("image") for meta in rt.list().values()}
-        # 防御:bundle meta 是第二事实源(containers.json 可能被外部清空)
+        # Defense: the bundle meta is the second source of truth
+        # (containers.json may be wiped externally)
         if os.path.isdir(rt.bundles):
             for fname in os.listdir(rt.bundles):
                 mpath = os.path.join(rt.bundles, fname, "meta.json")
@@ -1313,7 +1323,7 @@ def cmd_logs(rt: ContainerRuntime, store: Store, args):
         elif a.startswith("--until="):
             until = a.split("=", 1)[1]
         elif a in ("--names", "--color", "--details"):
-            pass  # accepted: v1 输出为合并行流
+            pass  # accepted: v1 output is a merged line stream
         elif a.startswith("-") and a != "--":
             die_usage("logs", f"Unknown option: {a}")
         else:
@@ -1326,7 +1336,7 @@ def cmd_logs(rt: ContainerRuntime, store: Store, args):
     def parse_ts(v):
         v = v.strip()
         try:
-            return float(v)  # unix 时间戳
+            return float(v)  # unix timestamp
         except ValueError:
             pass
         try:
@@ -1364,7 +1374,8 @@ def cmd_logs(rt: ContainerRuntime, store: Store, args):
             die_usage("logs", f"invalid --tail value: {tail}")
 
     def prepare(raw_line):
-        """过滤(since/until)并按 flags 变换一行;返回输出文本或 None。"""
+        """Filter (since/until) and transform a line per the flags; returns
+        the output text or None."""
         nl = "\n" if raw_line.endswith("\n") else ""
         body = raw_line[:-1] if nl else raw_line
         m = ts_re.match(body)
@@ -2129,7 +2140,8 @@ def resolve_host(argv: list):
 
 
 def main():
-    # 客户端模式：-H/--host 需在 argparse 之前拦截（argparse 会拒绝未知选项）
+    # Client mode: -H/--host must be intercepted before argparse (argparse
+    # rejects unknown options)
     remote_host, argv = resolve_host(sys.argv[1:])
     sys.argv = [sys.argv[0], *argv]
 

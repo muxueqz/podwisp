@@ -30,10 +30,11 @@ class RuntimeError_(Exception):
 
 
 def copy_host_resolv(rootfs: str) -> None:
-    """把宿主机 /etc/resolv.conf 复制进容器根文件系统。
+    """Copy the host /etc/resolv.conf into the container root filesystem.
 
-    alpine/musl 镜像常不带可用 resolver 配置（构建期 apk、容器内 npm 等会
-    DNS 失败）；podman 默认把宿主机 resolv.conf 提供给容器，这里对齐该行为。
+    alpine/musl images often ship no usable resolver config (build-time apk
+    and in-container npm would fail DNS); podman hands the host resolv.conf
+    to containers by default — this aligns with that behavior.
     """
     try:
         with open("/etc/resolv.conf", "rb") as f:
@@ -85,9 +86,10 @@ class ContainerRuntime:
         return os.path.join(self.bundles, name, "container.log")
 
     def refresh_hosts_files(self):
-        """容器内 DNS(host 网络路径):把同组 running 容器的名称/别名
-        → 127.0.0.1 写入每个容器 upper 的 /etc/hosts 受管块。
-        create 与 start 后全量刷新;用户自定义网络走 aardvark-dns。"""
+        """Container DNS (host-network path): write the names/aliases of the
+        group's running containers -> 127.0.0.1 into each container upper's
+        /etc/hosts managed block. Fully refreshed after create and start;
+        user-defined networks use aardvark-dns instead."""
         ctrs = self._load_containers()
         entries = []
         for cname, meta in ctrs.items():
@@ -125,9 +127,10 @@ class ContainerRuntime:
                 continue
 
     def refresh_network_dns(self, netname: str = None):
-        """同步用户网络的 aardvark 配置(共享 netns 回退路径):
-        running 容器(containers.json + bundle meta 双源)→ 每网络一个
-        配置文件,SIGHUP 热加载。netavark 路径由每次 setup 自行维护。"""
+        """Sync the user network's aardvark config (shared-netns fallback
+        path): running containers (containers.json + bundle meta, two
+        sources) -> one config file per network, hot-reloaded via SIGHUP.
+        The netavark path maintains its own config on every setup."""
         nets = net.load_networks(self.run_root)
         targets = [netname] if netname else list(nets)
         for nname in targets:
@@ -333,8 +336,9 @@ class ContainerRuntime:
                     {"type": "network", "path": ns["netns"]},
                 ]
                 if ns.get("mntns"):
-                    # keeper 路径:overlay 由 keeper 挂载,显式加入其 mount ns;
-                    # 共享 netns 路径无 keeper,继承 nsd 上下文即可
+                    # keeper path: the keeper mounts the overlay — join its
+                    # mount ns explicitly; the shared-netns path has no
+                    # keeper, inheriting the nsd context is enough
                     spec["linux"]["namespaces"] += [
                         {"type": "mount", "path": ns["mntns"]},
                     ]
@@ -351,7 +355,8 @@ class ContainerRuntime:
         bundle = os.path.join(self.bundles, name)
         os.makedirs(os.path.join(bundle, "upper"), exist_ok=True)
         os.makedirs(os.path.join(bundle, "work"), exist_ok=True)
-        # DNS：overlay 模式下 upper/etc 会遮蔽镜像层，这里预注入宿主机配置
+        # DNS: in overlay mode upper/etc shadows the image layer — pre-inject
+        # the host config here
         copy_host_resolv(os.path.join(bundle, "upper"))
 
         user_nets = net.load_networks(self.run_root)
@@ -396,8 +401,9 @@ class ContainerRuntime:
                             err = "no output"
                         raise RuntimeError_(
                             f"netavark setup failed: {err or 'keeper exited'}")
-                    # aardvark:netavark setup 已写 DNS 配置并拉起 aardvark(-a);
-                    # 容器 resolv.conf 指向其 dns_server_ips(网关 IP)
+                    # aardvark: netavark setup already wrote the DNS config
+                    # and started aardvark (-a); the container resolv.conf
+                    # points at its dns_server_ips (gateway IPs)
                     with open(out) as f:
                         dns_ips = (json.load(f).get("dns_server_ips") or [])
                     if not dns_ips:
@@ -408,7 +414,8 @@ class ContainerRuntime:
                         f.write("".join(f"nameserver {ip}\n" for ip in dns_ips))
                     netavark_ok = True
                 except (RuntimeError_, OSError, ValueError) as e:
-                    # 嵌套环境 setns 被禁等:回退共享 netns + aardvark
+                    # setns denied in nested sandboxes etc.: fall back to
+                    # shared netns + aardvark
                     import sys as _sys
                     print(f"podwisp: netavark setup unavailable ({e}); "
                           f"falling back to shared netns + aardvark-dns",
@@ -418,10 +425,11 @@ class ContainerRuntime:
                     keeper = None
                     netavark_ok = False
             if not netavark_ok:
-                # 共享 netns 回退:每网络一个 netns(网络级 DNS 服务常驻
-                # 127.0.0.1:53)。容器不经 config.json 声明 netns(crun 对
-                # ns 文件的 open 在嵌套环境会 EPERM),由 start 脚本先
-                # setns 再 crun,进程继承该 netns
+                # Shared-netns fallback: one netns per network (a network-
+                # scoped DNS server resident on 127.0.0.1:53). Containers do
+                # NOT declare the netns in config.json (crun's open of ns
+                # files gets EPERM in nested sandboxes); the start script
+                # setns's first, then crun — processes inherit the netns
                 dns_pid_file = os.path.join(self.run_root, "netns",
                                             f"net-{args['network']}",
                                             "aardvark.pid")
@@ -431,16 +439,18 @@ class ContainerRuntime:
                     net.refresh_aardvark(self.run_root, args["network"], [],
                                          force=force)
                 except net.NetworkError as e:
-                    # aardvark 不可用(如嵌套沙箱内其 child 无法运行)→
-                    # 降级 host 网络 + hosts 注入(已验证路径),容器保持可用
+                    # aardvark unavailable (e.g. its child cannot run in a
+                    # nested sandbox) -> degrade to host networking + hosts
+                    # injection (the verified path), containers stay usable
                     print(f"podwisp: {e}; falling back to host networking "
                           f"+ hosts injection", file=sys.stderr)
                     args["network"] = "host"
                 else:
                     if force:
-                        # 同网络其他容器 join 的旧 netns 已随旧服务失效 →
-                        # 全部重启以重新加入新 netns(best-effort,失败不
-                        # 阻断创建)
+                        # The other containers joined the old netns which
+                        # died with the old server -> restart them all to
+                        # rejoin the new netns (best-effort, failures do not
+                        # block creation)
                         for cname, m in self._load_containers().items():
                             if (cname != name
                                     and m.get("network") == args["network"]
@@ -503,7 +513,7 @@ class ContainerRuntime:
             "created_at": time.time(),
             "command": args.get("command", []),
             "keeper": args.get("ns"),
-            # 与 _build_spec 的 cwd 同优先级：CLI -w > 镜像 WorkingDir > /
+            # Same priority as _build_spec's cwd: CLI -w > image WorkingDir > /
             "cwd": args.get("workdir")
                    or (image_cfg.get("config") or {}).get("WorkingDir") or "/",
             "aliases": args.get("aliases") or [],
@@ -511,7 +521,8 @@ class ContainerRuntime:
         os.makedirs(bundle, exist_ok=True)
         with open(self._meta_path(name), "w") as f:
             json.dump(meta, f, indent=2)
-        # 容器内 DNS:host 网络走 /etc/hosts 受管块(同组 running 容器名/别名)
+        # Container DNS: host network uses the /etc/hosts managed block (the
+        # group's running container names/aliases)
         if meta.get("net_driver") == "shared":
             self.refresh_network_dns(meta["network"])
         self.refresh_hosts_files()
@@ -544,8 +555,8 @@ class ContainerRuntime:
         state = os.path.join(self.run_root, "netns", name)
         os.makedirs(state, exist_ok=True)
         if meta.get("net_driver") == "shared":
-            # 预检:nsd 重启后其 user-ns 变更,旧 DNS 服务的 netns 会
-            # setns EPERM(host 侧 open 不受限)→ 不可进入则强制重启
+            # Pre-check: the DNS server may have died with nsd/churn -> if
+            # un-joinable, force-restart it (host-side open is unrestricted)
             dns_pid_file = os.path.join(self.run_root, "netns",
                                         f"net-{meta['network']}",
                                         "aardvark.pid")
@@ -554,8 +565,9 @@ class ContainerRuntime:
                                      [(name, [name] + list(meta.get("aliases")
                                                            or []))],
                                      force=True)
-                # 同网络其他容器 join 的旧 netns 已随旧服务失效 → 全部
-                # 重启以重新加入新 netns(本容器随后正常 start)
+                # The other containers joined the old netns which died with
+                # the old server -> restart them all to rejoin the new netns
+                # (this container then starts normally)
                 for cname, m in self._load_containers().items():
                     if (cname != name
                             and m.get("network") == meta["network"]
@@ -572,9 +584,10 @@ class ContainerRuntime:
                     ["pasta", "--netns", keeper["netns"], "--no-pidns",
                      "--config-net", *net.parse_ports(meta.get("ports", []))]))
             elif meta.get("net_driver") == "shared":
-                # 共享 netns:overlay 在 nsd 上下文挂载;netns 的进入由下方
-                # crun 行的 nsenter 完成(config.json 不声明 network ns,
-                # 规避嵌套环境 crun 对 ns 文件 open 的 EPERM)
+                # Shared netns: the overlay is mounted in the nsd context;
+                # the netns entry happens via nsenter on the crun line below
+                # (config.json declares no network ns — this avoids crun's
+                # EPERM on ns-file open in nested sandboxes)
                 ovl = (f"lowerdir={self.store.image_dir(meta['image'])}/rootfs,"
                        f"upperdir={bundle}/upper,workdir={bundle}/work,userxattr")
                 script_lines.append(
@@ -586,15 +599,18 @@ class ContainerRuntime:
                 f"lowerdir={self.store.image_dir(meta['image'])}/rootfs,"
                 f"upperdir={bundle}/upper,workdir={bundle}/work,userxattr "
                 f"{bundle}/rootfs || exit 1")
-        # stop-then-start 流程:crun 状态残留(stopped/created)会让 run 报
-        # already exists,先清掉状态再 run(config.json 保留在 bundle 中)
+        # stop-then-start flow: leftover crun state (stopped/created) makes
+        # run fail with "already exists" — clear the state before run (the
+        # config.json stays in the bundle)
         st = self.status(name)
         if st in ("stopped", "created"):
             self._crun("delete", name, check=False)
         crun_cmd = self._crun_cmd("run", "--detach", "--bundle", bundle, name)
-        # 容器 stdout/stderr 持久化（podman logs）：经 stamper 逐行打
-        # RFC3339 时间戳后追加到 container.log（重启累积）。管道写端由容器
-        # init 持有，stamper 常驻到容器退出，随后管道 EOF 自然结束。
+        # Container stdout/stderr persistence (podman logs): stamped line by
+        # line with RFC3339 timestamps and appended to container.log
+        # (accumulating across restarts). The pipe's write end is held by the
+        # container init; the stamper stays alive until the container exits,
+        # then ends naturally on pipe EOF.
         stamper = os.path.join(self.run_root, "log-stamp.py")
         if not os.path.exists(stamper):
             with open(stamper, "w") as f:
@@ -608,9 +624,10 @@ class ContainerRuntime:
                      + _shlex.quote(stamper) + " >> "
                      + _shlex.quote(self.log_path(name)))
         if meta.get("net_driver") == "shared":
-            # python setns 只影响 python 子进程自身,sh/crun 不继承 → 用
-            # nsenter setns 自身后 exec crun(overlay 挂载在 nsd 的 mount
-            # ns,nsenter --net 仅改 net ns,挂载保持可见)
+            # python setns only affects the python subprocess itself — sh/crun
+            # do not inherit it → use nsenter: it setns's its own process then
+            # execs crun (the overlay is mounted in nsd's mount ns; nsenter
+            # --net only changes the net ns, the mount stays visible)
             pid_file = os.path.join(self.run_root, "netns",
                                     f"net-{meta['network']}", "aardvark.pid")
             script_lines.append(
@@ -637,7 +654,8 @@ class ContainerRuntime:
         self._save_containers(ctrs)
         if meta.get("net_driver") == "shared":
             self.refresh_network_dns(meta["network"])
-        # 新容器就位后刷新同组 hosts(晚起容器立即可被解析)
+        # Refresh the group's hosts files once the new container is in place
+        # (a late-started container becomes resolvable immediately)
         self.refresh_hosts_files()
 
     def foreground_cmd(self, name: str) -> list:
@@ -662,7 +680,8 @@ class ContainerRuntime:
 
     def delete(self, name: str):
         self._crun("delete", name, check=False)
-        # 失败启动留下的 crun 状态目录会让后续 run 报 cannot open status file
+        # A failed start leaves crun state dirs that make later runs fail
+        # with "cannot open status file"
         shutil.rmtree(os.path.join(self.run_root, "crun-root", name),
                       ignore_errors=True)
         bundle = os.path.join(self.bundles, name)
@@ -689,12 +708,14 @@ class ContainerRuntime:
         ctrs = self._load_containers()
         ctrs.pop(name, None)
         self._save_containers(ctrs)
-        # 共享 netns 网络的 aardvark 条目随容器删除同步;hosts 受管块亦刷新
+        # The shared-netns network's aardvark entries sync with the container
+        # deletion; the hosts managed block is refreshed too
         self.refresh_network_dns()
         self.refresh_hosts_files()
 
     def set_network(self, name: str, network: str):
-        """network connect/disconnect(仅停止中容器):更新 meta 的 network。"""
+        """network connect/disconnect (stopped containers only): update the
+        meta's network."""
         ctrs = self._load_containers()
         meta = ctrs.get(name)
         if not meta:
@@ -711,7 +732,8 @@ class ContainerRuntime:
         self.refresh_hosts_files()
 
     def rename(self, old: str, new: str):
-        """重命名停止中的容器:bundle 目录 + crun 状态 + 状态文件同步。"""
+        """Rename a stopped container: sync the bundle dir, crun state and
+        the state files."""
         ctrs = self._load_containers()
         meta = ctrs.get(old)
         if not meta:
@@ -797,14 +819,17 @@ class ContainerRuntime:
         cmd = ["unshare", "--user", "--map-root-user", "--mount",
                "--", "sh", "-c", inner]
         if meta.get("net_driver") == "shared":
-            # 预检:DNS 服务可能因 nsd/churn 失效 → 不可进入则强制重启
+            # Pre-check: the DNS server may have died with nsd/churn -> if
+            # un-joinable, force-restart it
             pid_file = os.path.join(self.run_root, "netns",
                                     f"net-{meta['network']}", "aardvark.pid")
             if not net.netns_joinable_from_nsd(self.run_root, pid_file):
                 net.refresh_aardvark(self.run_root, meta["network"],
                                      [(name, [name])], force=True)
-            # 共享 netns:宿主侧无法 setns(网络归 nsd user-ns)→ 在 nsd 内
-            # nsenter 进网络 netns 后执行;输出走日志,结束标记回传退出码
+            # Shared netns: the host side cannot setns (the network belongs
+            # to nsd's user-ns) -> nsenter into the network netns inside nsd
+            # before executing; output goes to a log file and a done-marker
+            # carries the exit code back
             state = os.path.join(self.run_root, "netns", name)
             os.makedirs(state, exist_ok=True)
             script_path = os.path.join(state, "exec.sh")

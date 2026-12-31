@@ -43,7 +43,7 @@ def _http(url, headers=None, data=None, method=None, timeout=30):
     return urllib.request.urlopen(req, timeout=timeout)
 
 
-# 可配置代理：config.toml 的 proxy 字段 / PODWISP_PROXY / https_proxy
+# Configurable proxy: config.toml proxy field / PODWISP_PROXY / https_proxy
 _PROXY_OPENER = None
 
 
@@ -80,8 +80,8 @@ class Reference:
         digest = None
         if "@" in ref:
             repo, digest = ref.split("@", 1)
-            # repo:tag@digest —— digest 优先，tag 必须从 repo 段剥掉，
-            # 否则拼出的 manifest 路径带冒号（registry 404）
+            # repo:tag@digest — digest wins; the tag must be stripped from
+            # the repo segment or the manifest path keeps a colon (404)
             if ":" in repo and "/" not in repo.rsplit(":", 1)[1]:
                 repo, tag = repo.rsplit(":", 1)
         elif ":" in ref and "/" not in ref.rsplit(":", 1)[1]:
@@ -203,7 +203,8 @@ class Store:
                         ctypes = r.headers.get("Content-Type", "")
                     return data, ctypes, headers, base
                 except (OSError, http.client.HTTPException) as e:
-                    # URLError/RemoteDisconnected 等网络类错误统一走重试
+                    # Network-class errors (URLError/RemoteDisconnected
+                    # etc.) go through the retry loop
                     last_err = e
                     time.sleep(1 + attempt)
         raise RegistryError(f"pull manifest {ref.original}: all hosts failed ({last_err})")

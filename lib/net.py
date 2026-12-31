@@ -239,11 +239,12 @@ def dns_config_dir(run_root: str, netname: str) -> str:
 
 
 def netns_joinable_from_nsd(run_root: str, pid_file: str) -> bool:
-    """从 nsd 上下文探测 netns 可进入性。
+    """Probe whether a netns is joinable from the nsd context.
 
-    nsd 重启后其 user-ns 变更,旧 DNS 服务的 netns 归属旧 user-ns,
-    nsd 内 setns 会 EPERM;而 host 侧的 /proc ns 文件 open 不受限,
-    存活检查会被骗过,故必须在 nsd 内实测。
+    After an nsd restart its user-ns changes: the old DNS server's netns is
+    owned by the old user-ns, so setns from inside nsd gets EPERM — while the
+    host-side /proc ns file open is unrestricted, which fools liveness
+    checks. Hence the real test must run inside nsd.
     """
     import time
     try:
@@ -277,18 +278,19 @@ def netns_joinable_from_nsd(run_root: str, pid_file: str) -> bool:
 
 def refresh_aardvark(run_root: str, netname: str, entries, port: int = 53,
                      force: bool = False):
-    """写入网络 DNS 配置(aardvark 文本行格式)并确保 aardvark 在共享
-    netns 内常驻(127.0.0.1:<port>,容器经 resolv.conf 指向 127.0.0.1)。
+    """Write the network DNS config (aardvark text format) and keep aardvark
+    resident in the shared netns (127.0.0.1:<port>; containers point at it
+    via resolv.conf).
 
-    entries: [(container_id, [names...])] —— 仅 running 容器。
-    配置变更通过 SIGHUP 热加载(aardvark 原生支持)。
+    entries: [(container_id, [names...])] — running containers only.
+    Config changes hot-reload via SIGHUP (aardvark-native).
     """
     import time
     import signal
     d = dns_config_dir(run_root, netname)
     lines = ["127.0.0.1"]
     for cid, names in entries:
-        # <id> <ipv4> <ipv6 空 = 两空格> <names 逗号分隔>
+        # <id> <ipv4> <ipv6 empty = two spaces> <comma-separated names>
         lines.append(f"{cid} 127.0.0.1  {','.join(names)}")
     with open(os.path.join(d, netname), "w") as f:
         f.write("\n".join(lines) + "\n")
@@ -297,7 +299,8 @@ def refresh_aardvark(run_root: str, netname: str, entries, port: int = 53,
     os.makedirs(state, exist_ok=True)
     pid_file = os.path.join(state, "aardvark.pid")
     if force:
-        # 强制重启:nsd 重启后旧服务的 netns 归属旧 user-ns,nsd 内不可进
+        # Force restart: after an nsd restart the old server's netns belongs
+        # to the old user-ns and is un-joinable from nsd
         try:
             with open(pid_file) as f:
                 os.kill(int(f.read().strip()), signal.SIGKILL)
@@ -312,7 +315,8 @@ def refresh_aardvark(run_root: str, netname: str, entries, port: int = 53,
         try:
             with open(pid_file) as f:
                 pid = int(f.read().strip())
-            # ns 文件可打开才算存活(僵尸进程的 ns 文件 open 会 EPERM)
+            # Alive only if the ns file opens (a zombie's ns file open gets
+            # EPERM)
             fd = os.open(f"/proc/{pid}/ns/net", os.O_RDONLY)
             os.close(fd)
             os.kill(pid, 0)
@@ -327,10 +331,12 @@ def refresh_aardvark(run_root: str, netname: str, entries, port: int = 53,
     aar = _bin("aardvark-dns")
     script = os.path.join(state, "aardvark.sh")
     with open(script, "w") as f:
-        # netns 归属关键:在 nsd 的 user-ns 内 unshare --net,新 netns 由该
-        # user-ns 拥有 → mapped root 可绑 53(直接在宿主 netns 绑会被拒);
-        # 容器同属 nsd user-ns,可 setns 加入。pasta 为该 netns 提供出站
-        # 连通(aardvark 上游转发依赖),并保持常驻。
+        # netns ownership is key: unshare --net inside nsd's user-ns so the
+        # new netns is owned by that user-ns → mapped root can bind 53
+        # (binding in the host netns is denied); containers share nsd's
+        # user-ns and can setns into it. pasta provides outbound
+        # connectivity for the netns (aardvark upstream forwarding) and stays
+        # resident.
         f.write("unshare --net -- sh -c "
                 f"'ip link set lo up 2>/dev/null || true; "
                 f"echo $$ > {pid_file}; "
@@ -354,9 +360,10 @@ def refresh_aardvark(run_root: str, netname: str, entries, port: int = 53,
             time.sleep(0.1)
             pid = None
     if pid:
-        # 存活宽限确认:aardvark 的 child 失败时主进程会延迟 ~2s 退出并留下
-        # 僵尸,其 /proc/<pid>/ns/net 会让容器 setns 报 EPERM;宽限复查后
-        # 仍存活才采信
+        # Grace liveness confirmation: when aardvark's child fails, the main
+        # process exits ~2s later and leaves a zombie whose
+        # /proc/<pid>/ns/net makes container setns fail with EPERM; trust
+        # the pid only if it survives the grace re-check
         time.sleep(2.5)
         try:
             fd = os.open(f"/proc/{pid}/ns/net", os.O_RDONLY)
@@ -545,7 +552,8 @@ def netavark_prepare(net_cfg: dict, container_name: str, ports: list,
     child netns pid is known) via the __NETNS_PID__ placeholder.
     """
     def _int_or_str(v: str):
-        # netavark 要求端口为 u16 整数；非数字（动态端口等）原样保留
+        # netavark requires u16 integer ports; non-numeric values (dynamic
+        # ports etc.) are passed through as-is
         try:
             return int(v)
         except ValueError:
@@ -570,7 +578,7 @@ def netavark_prepare(net_cfg: dict, container_name: str, ports: list,
                           for p in ports or []],
     }
     request_path = os.path.join(state_dir, "netavark-in.json")
-    os.makedirs(state_dir, exist_ok=True)  # 调用方可能尚未创建 netns/<name>/
+    os.makedirs(state_dir, exist_ok=True)  # the caller may not have created netns/<name>/
     with open(request_path, "w") as f:
         json.dump(request, f)
     nv, aa = _bin("netavark"), _bin("aardvark-dns")
