@@ -13,12 +13,15 @@ import hashlib
 import http.client
 import json
 import os
-import shutil
 import platform
+import re
+import shutil
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
+import uuid
 
 from lib.util import atomic_write_bytes, copy_tree_fast
 
@@ -166,7 +169,6 @@ class Store:
         digest = "sha256:" + hashlib.sha256(data).hexdigest()
         path = self.blob_path(digest)
         if not os.path.exists(path):
-            import uuid
             tmp = path + ".tmp." + uuid.uuid4().hex
             with open(tmp, "wb") as f:
                 f.write(data)
@@ -198,7 +200,6 @@ class Store:
     def _apply_bearer(self, error, ref: Reference, headers: dict) -> bool:
         """Given a 401 HTTPError, fetch a Bearer token per its
         WWW-Authenticate challenge and set Authorization."""
-        import re
         www = error.headers.get("WWW-Authenticate", "") \
             if getattr(error, "headers", None) else ""
         m_realm = re.search(r'realm="([^"]+)"', www)
@@ -222,7 +223,6 @@ class Store:
         when available), a single Bearer-token retry on 401 — no more
         throwaway manifests/latest probe request. Network errors retry
         up to 3 attempts per host."""
-        import time
         last_err = None
         for base in self._candidate_hosts(ref):
             headers = {"Accept": ACCEPT}
@@ -257,8 +257,6 @@ class Store:
     def _fetch_blob_to_path(self, ref: Reference, digest: str, headers, dest: str):
         """Stream a blob to dest.tmp.<uuid> while hashing; os.replace on
         verified digest. Bounded memory regardless of layer size."""
-        import time
-        import uuid
         h = dict(headers)
         h["Accept"] = ACCEPT
         _, expect_hex = digest.split(":", 1)
@@ -549,7 +547,6 @@ class Store:
         suffix (thread-safe), reflink copy, wrapped {"config": cfg} shape.
         When image_id is None it is derived as sha256 of the config JSON.
         """
-        import uuid
         if image_id is None:
             image_id = self.image_id_for_cfg(cfg)
         img_dir = self.image_dir(image_id)
@@ -575,7 +572,6 @@ class Store:
         given, image_id is derived after finalization (needed when apply_fn
         computes a diff_id while consuming its input, e.g. commit's
         single-pass hashing tar reader)."""
-        import uuid
         final_id_known = image_id is not None or finalize_cfg is None
         if final_id_known:
             if image_id is None:

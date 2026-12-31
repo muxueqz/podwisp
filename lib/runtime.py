@@ -22,10 +22,6 @@ from lib.store import Store
 from lib.util import overlay_opts, shq, wait_until
 
 
-class Runtime_(Exception):
-    pass
-
-
 class RuntimeError_(Exception):
     pass
 
@@ -347,7 +343,6 @@ class ContainerRuntime:
     def _probe_overlay(self) -> bool:
         """Probe whether this environment supports overlay mounting inside a
         user-ns (the upperdir filesystem has limitations)."""
-        import tempfile
         base = os.path.join(self.run_root, ".probe")
         os.makedirs(os.path.join(base, "u"), exist_ok=True)
         os.makedirs(os.path.join(base, "w"), exist_ok=True)
@@ -684,7 +679,6 @@ class ContainerRuntime:
         ns): joining keeper netns from the host is denied, and the full uid
         map lets images chown to non-root users (redis uid 999)."""
         import shlex as _shlex
-        import time
         meta = self.get(name)
         if not meta:
             raise NoSuchContainerError(name)
@@ -1040,11 +1034,13 @@ class ContainerRuntime:
             code = 1
             if wait_until(lambda: os.path.exists(done), 60, 0.1):
                 try:
-                    code = int(open(done).read().strip())
+                    with open(done) as f:
+                        code = int(f.read().strip())
                 except (OSError, ValueError):
                     code = 1
             try:
-                sys.stdout.write(open(log_path).read())
+                with open(log_path) as f:
+                    sys.stdout.write(f.read())
             except OSError:
                 pass
             return code

@@ -19,9 +19,13 @@ Design note (measured in this nested environment):
 import json
 import os
 import shutil
+import signal
 import subprocess
+import time
 
-from lib.util import overlay_opts, shq, wait_until
+from lib.util import atomic_write_json, overlay_opts, shq, wait_until
+
+DEVNULL = subprocess.DEVNULL
 
 # Overlay mounting needs user+mount ns; non-host networks additionally need net ns
 _KEEPER_UNSHARE = ["unshare", "--user", "--map-root-user", "--mount", "--net"]
@@ -89,7 +93,6 @@ def start_nsd(run_root: str) -> dict:
     chown to any container user (e.g. redis uid 999); falls back to
     --map-root-user on older util-linux.
     """
-    import time
     state = _nsd_state(run_root)
     os.makedirs(state, exist_ok=True)
     pid_file = os.path.join(state, "pid")
@@ -119,7 +122,6 @@ def start_nsd(run_root: str) -> dict:
         os.unlink(ready_file)
     except OSError:
         pass
-    import time
     proc = subprocess.Popen(
         ["unshare", "--user", "--mount", "sh", sh_path],
         stdout=DEVNULL, stderr=DEVNULL, start_new_session=True)
@@ -176,7 +178,6 @@ def start_keeper(run_root: str, name: str, ovl_opts: dict,
 
     Returns {"pid", "netns", "userns", "mntns", "state", "merged"}.
     """
-    import time
     state = os.path.join(run_root, "netns", name)
     os.makedirs(state, exist_ok=True)
     nsd = start_nsd(run_root)
@@ -246,7 +247,6 @@ def netns_joinable_from_nsd(run_root: str, pid_file: str) -> bool:
     host-side /proc ns file open is unrestricted, which fools liveness
     checks. Hence the real test must run inside nsd.
     """
-    import time
     try:
         with open(pid_file) as f:
             sp = f.read().strip()
@@ -284,7 +284,6 @@ def refresh_aardvark(run_root: str, netname: str, entries, port: int = 53,
     entries: [(container_id, [names...])] — running containers only.
     Config changes hot-reload via SIGHUP (aardvark-native).
     """
-    import time
     import signal
     d = dns_config_dir(run_root, netname)
     lines = ["127.0.0.1"]
@@ -416,7 +415,6 @@ def pasta_attach(netns: str, userns: str, ports: list, log_path: str = None):
     )
     if log_path:
         err.close()
-    import time
     time.sleep(1.0)  # give pasta time to configure the netns
     rc = proc.poll()
     if rc is None or rc == 0:
@@ -430,14 +428,10 @@ def pasta_attach(netns: str, userns: str, ports: list, log_path: str = None):
 
 def stop_keeper(pid: int):
     """Kill the keeper: deleting the netns makes pasta exit as well."""
-    import signal
     try:
         os.kill(pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
-
-
-DEVNULL = subprocess.DEVNULL
 
 
 def wrap_network_cmd(network: str, crun_args: list, ports: list) -> list:
@@ -478,11 +472,7 @@ def load_networks(run_root: str) -> dict:
 
 
 def save_networks(run_root: str, nets: dict):
-    path = networks_path(run_root)
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(nets, f, indent=2)
-    os.replace(tmp, path)
+    atomic_write_json(networks_path(run_root), nets, indent=2)
 
 
 def create_network(run_root: str, name: str, subnet: str = None,
@@ -523,9 +513,8 @@ def _bin(binary: str) -> str:
 
 
 def _ensure_binary(binary: str):
-    found = shutil.which(binary) or any(
-        os.path.isfile(os.path.join(d, binary)) for d in _BIN_DIRS)
-    if not found:
+    found = _bin(binary)
+    if not (shutil.which(found) or os.path.isfile(found)):
         raise NetworkError(
             f"{binary} not found in PATH — install it (or its package) to use "
             f"this network backend; 'pasta' remains the default rootless path")
