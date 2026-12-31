@@ -538,3 +538,97 @@ class TestParseSimpleFlags(unittest.TestCase):
             with self.assertRaises(SystemExit) as cm:
                 podwisp._parse_simple_flags("stop", argv, value_opts=("t", "time"))
             self.assertEqual(cm.exception.code, 125, argv)
+
+
+FAKE_CRUN = r'''
+import json, os, sys
+args = sys.argv[1:]
+root = "."
+if "--root" in args:
+    i = args.index("--root"); root = args[i + 1]; args = args[:i] + args[i + 2:]
+os.makedirs(root, exist_ok=True)
+db_path = os.path.join(root, "fake-db.json")
+log_path = os.path.join(root, "fake-log.txt")
+db = {}
+if os.path.exists(db_path):
+    db = json.load(open(db_path))
+with open(log_path, "a") as f:
+    f.write(" ".join(args) + "\n")
+cmd = args[0] if args else ""
+if cmd == "state":
+    e = db.get(args[1])
+    if e is None:
+        sys.stderr.write("no such container\n"); sys.exit(1)
+    print(json.dumps(e))
+elif cmd == "kill":
+    e = db.get(args[1])
+    if e is None:
+        sys.exit(1)
+    e.setdefault("signals", []).append(args[2])
+    e["status"] = "stopped"
+elif cmd == "delete":
+    db.pop(args[1] if len(args) > 1 else "", None)
+elif cmd == "run":
+    db[args[-1]] = {"status": "running", "pid": 4242}
+json.dump(db, open(db_path, "w"))
+'''
+
+
+class TestFakeCrunIntegration(unittest.TestCase):
+    """ContainerRuntime against a scripted fake crun: real subprocess
+    calls, state transitions, and call-count assertions."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.fake = os.path.join(self.tmp, "crun")
+        with open(self.fake, "w") as f:
+            f.write("#!/usr/bin/env python3\n" + FAKE_CRUN)
+        os.chmod(self.fake, 0o755)
+        self.rt = _fake_runtime(self.tmp)
+        self.rt.runtime = self.fake
+        self.root = os.path.join(self.tmp, "crun-root")
+        os.makedirs(self.root, exist_ok=True)
+        self.db_path = os.path.join(self.root, "fake-db.json")
+        self.log_path = os.path.join(self.root, "fake-log.txt")
+
+    def _seed(self, name="web", status="running"):
+        with open(self.db_path, "w") as f:
+            json.dump({name: {"status": status, "pid": 4242}}, f)
+        self.rt.state.put(name, {"name": name, "status": status,
+                                  "network": "host", "aliases": []})
+
+    def _calls(self):
+        if not os.path.exists(self.log_path):
+            return []
+        return open(self.log_path).read().splitlines()
+
+    def test_status_and_state_info(self):
+        self._seed()
+        self.assertEqual(self.rt.status("web"), "running")
+        self.assertEqual(self.rt.state_info("web")["pid"], 4242)
+
+    def test_ps_probes_only_running_metas(self):
+        self._seed("web", "running")
+        self.rt.state.put("db", {"name": "db", "status": "created",
+                                  "network": "host", "aliases": []})
+        rows = engine.list_containers(self.rt)
+        state_calls = [c for c in self._calls() if c.startswith("state ")]
+        self.assertEqual(len(state_calls), 1)  # created container not probed
+        self.assertEqual({r["name"]: r["status"] for r in rows},
+                         {"web": "running", "db": "created"})
+
+    def test_stop_then_delete_flow(self):
+        self._seed()
+        self.rt.stop("web")
+        self.assertEqual(self.rt.status("web"), "stopped")
+        kills = [c for c in self._calls() if c.startswith("kill ")]
+        self.assertEqual(kills, ["kill web TERM"])
+        self.rt.delete("web")
+        self.assertEqual(self.rt.state.load(), {})
+        self.assertEqual(self.rt.status("web"), "unknown")
+
+    def test_missing_stop_never_calls_crun_kill(self):
+        from lib.runtime import NoSuchContainerError
+        with self.assertRaises(NoSuchContainerError):
+            self.rt.stop("ghost")
+        self.assertEqual([c for c in self._calls() if c.startswith("kill ")], [])
