@@ -823,18 +823,11 @@ def cmd_network(rt: ContainerRuntime, store: Store, args):
             print(cfg["name"])
         elif sub in ("ls", "list"):
             nets = net.load_networks(rt.run_root)
-            fmt, noheading = None, False
-            j = 1
-            while j < len(rest):
-                a = rest[j]
-                if a.startswith("--format="):
-                    fmt = a.split("=", 1)[1]
-                elif a == "--format" and j + 1 < len(rest):
-                    j += 1
-                    fmt = rest[j]
-                elif a in ("--noheading", "--no-trunc", "-q"):
-                    noheading = True
-                j += 1
+            _opts, _pos = _parse_simple_flags(
+                "network", rest[1:], value_opts=("format",),
+                bool_opts=("noheading", "no-trunc", "q"))
+            fmt = _opt(_opts, "format")
+            noheading = bool(_opt(_opts, "noheading", "no-trunc", "q"))
             if fmt == "{{.Name}}":
                 for n in nets:
                     print(n)
@@ -988,9 +981,11 @@ def cmd_volume(rt: ContainerRuntime, store: Store, args):
         for v in store.volume_ls():
             print(f"{'local':<10}{v}")
     elif sub == "rm":
-        if len(rest) < 2:
+        _opts, _pos = _parse_simple_flags(
+            "volume", rest[1:], bool_opts=("f", "force"))
+        if not _pos:
             die("volume rm: name required")
-        name = rest[1]
+        name = _pos[0]
         if not os.path.isdir(store.volume_path(name)):
             die_error(f'no volume with name "{name}" found: no such volume', code=1)
         in_use = {m.get("volume") for c in rt.list().values()
@@ -999,9 +994,10 @@ def cmd_volume(rt: ContainerRuntime, store: Store, args):
             die_error(f"volume {name} is in use by a container", code=1)
         store.volume_rm(name)
     elif sub == "inspect":
-        if len(rest) < 2:
+        _opts, _pos = _parse_simple_flags("volume", rest[1:])
+        if not _pos:
             die("volume inspect: name required")
-        name = rest[1]
+        name = _pos[0]
         if not os.path.isdir(store.volume_path(name)):
             print("[]")
             die_error(f'no such volume "{name}"')
@@ -1016,7 +1012,7 @@ def cmd_volume(rt: ContainerRuntime, store: Store, args):
 
 def cmd_tag(rt: ContainerRuntime, store: Store, args):
     """podman tag: add references to an existing image."""
-    refs = [a for a in args.rest if not (a.startswith("-") and a != "--")]
+    _opts, refs = _parse_simple_flags("tag", args.rest or [])
     if len(refs) < 2:
         die_usage("tag", "tag <image> <new-ref>...")
     src = refs[0]
@@ -1548,19 +1544,9 @@ def cmd_load(rt: ContainerRuntime, store: Store, args):
     import shutil
     import tarfile
     import tempfile
-    path = None
-    rest = args.rest or []
-    i = 0
-    while i < len(rest):
-        a = rest[i]
-        if a in ("-i", "--input"):
-            i += 1
-            path = rest[i]
-        elif a.startswith("--input="):
-            path = a.split("=", 1)[1]
-        elif not a.startswith("-"):
-            path = a
-        i += 1
+    opts, pos = _parse_simple_flags(
+        "load", args.rest or [], value_opts=("i", "input"))
+    path = _opt(opts, "i", "input") or (pos[0] if pos else None)
     if not path:
         die_usage("load", "load -i <file>")
     loaded = []
@@ -1598,19 +1584,10 @@ def cmd_import(rt: ContainerRuntime, store: Store, args):
     import hashlib
     import shutil
     import tempfile
-    src, ref = None, None
-    rest = args.rest or []
-    i = 0
-    while i < len(rest):
-        a = rest[i]
-        if a in ("-m", "--message"):
-            i += 1  # message is accepted and ignored
-        elif not a.startswith("-"):
-            if src is None:
-                src = a
-            elif ref is None:
-                ref = a
-        i += 1
+    _opts, pos = _parse_simple_flags(
+        "import", args.rest or [], value_opts=("m", "message"))
+    src = pos[0] if pos else None
+    ref = pos[1] if len(pos) > 1 else None
     if not src:
         die_usage("import", "import <tarball> [<ref>]")
     _h = hashlib.sha256()
@@ -1642,19 +1619,10 @@ def cmd_commit(rt: ContainerRuntime, store: Store, args):
     import hashlib
     import shutil
     import tempfile
-    ctr, ref = None, None
-    rest = args.rest or []
-    i = 0
-    while i < len(rest):
-        a = rest[i]
-        if a in ("-m", "--message"):
-            i += 1  # message is accepted and ignored
-        elif not a.startswith("-"):
-            if ctr is None:
-                ctr = a
-            elif ref is None:
-                ref = a
-        i += 1
+    _opts, pos = _parse_simple_flags(
+        "commit", args.rest or [], value_opts=("m", "message"))
+    ctr = pos[0] if pos else None
+    ref = pos[1] if len(pos) > 1 else None
     if not ctr:
         die_usage("commit", "commit <container> [<ref>]")
     meta = rt.get(ctr)
@@ -1748,30 +1716,15 @@ def cmd_login(rt: ContainerRuntime, store: Store, args):
     """podman login: store registry credentials in the podwisp authfile."""
     import base64
     import getpass
-    rest = args.rest or []
-    i = 0
-    user = pwd = registry = authfile = None
-    stdin = False
-    while i < len(rest):
-        a = rest[i]
-        if a in ("-u", "--username"):
-            i += 1
-            user = rest[i]
-        elif a.startswith("--username="):
-            user = a.split("=", 1)[1]
-        elif a in ("-p", "--password"):
-            i += 1
-            pwd = rest[i]
-        elif a.startswith("--password="):
-            pwd = a.split("=", 1)[1]
-        elif a == "--password-stdin":
-            stdin = True
-        elif a in ("-a", "--authfile"):
-            i += 1
-            authfile = rest[i]
-        elif not a.startswith("-") and registry is None:
-            registry = a
-        i += 1
+    opts, pos = _parse_simple_flags(
+        "login", args.rest or [],
+        value_opts=("u", "username", "p", "password", "a", "authfile"),
+        bool_opts=("password-stdin",))
+    user = _opt(opts, "u", "username")
+    pwd = _opt(opts, "p", "password")
+    authfile = _opt(opts, "a", "authfile")
+    stdin = bool(_opt(opts, "password-stdin"))
+    registry = pos[0] if pos else None
     registry = registry or "docker.io"
     if stdin:
         pwd = sys.stdin.readline().rstrip("\n")
@@ -1794,17 +1747,10 @@ def cmd_login(rt: ContainerRuntime, store: Store, args):
 
 def cmd_logout(rt: ContainerRuntime, store: Store, args):
     """podman logout: remove registry credentials from the authfile."""
-    rest = args.rest or []
-    i = 0
-    registry = authfile = None
-    while i < len(rest):
-        a = rest[i]
-        if a in ("-a", "--authfile"):
-            i += 1
-            authfile = rest[i]
-        elif not a.startswith("-") and registry is None:
-            registry = a
-        i += 1
+    opts, pos = _parse_simple_flags(
+        "logout", args.rest or [], value_opts=("a", "authfile"))
+    authfile = _opt(opts, "a", "authfile")
+    registry = pos[0] if pos else None
     registry = registry or "docker.io"
     path = _authfile_path(store, authfile)
     data = _read_authfile(path)
