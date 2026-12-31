@@ -1690,3 +1690,43 @@ class TestParseRunArgsTable(unittest.TestCase):
                 "myvol")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("myvol", r.stdout)
+
+
+class TestHelpPosition(unittest.TestCase):
+    def test_help_before_positional_detection(self):
+        self.assertFalse(podwisp._wants_command_help("exec", ["ctr", "ls", "--help"]))
+        self.assertTrue(podwisp._wants_command_help("exec", ["-it", "--help", "ctr", "ls"]))
+        self.assertFalse(podwisp._wants_command_help("run", ["-d", "alpine", "ls", "--help"]))
+        self.assertTrue(podwisp._wants_command_help("run", ["-d", "--help"]))
+        self.assertFalse(podwisp._wants_command_help("create", ["alpine", "-h"]))
+        self.assertTrue(podwisp._wants_command_help("create", ["-h"]))
+        self.assertTrue(podwisp._wants_command_help("logs", ["ctr", "--help"]))
+
+    def test_exec_help_passthrough_to_container(self):
+        import subprocess
+        import sys
+        env = dict(os.environ)
+        env["HOME"] = _test_tmp()
+        env["XDG_RUNTIME_DIR"] = _test_tmp()
+        r = subprocess.run([sys.executable, "podwisp.py", "exec", "ghostctr",
+                            "ls", "--help"], capture_output=True, text=True,
+                           env=env, timeout=60)
+        self.assertEqual(r.returncode, 125, r.stdout + r.stderr)
+        self.assertIn('no container with name or ID "ghostctr" found', r.stderr)
+        self.assertNotIn("Usage: podwisp exec", r.stdout + r.stderr)
+
+    def test_command_help_still_works(self):
+        import subprocess
+        import sys
+        env = dict(os.environ)
+        env["HOME"] = _test_tmp()
+        env["XDG_RUNTIME_DIR"] = _test_tmp()
+        for argv, needle in ((["exec", "--help"], "Usage: podwisp exec"),
+                             (["run", "-d", "--help"], "Usage: podwisp run"),
+                             (["ps", "--help"], "Usage: podwisp ps"),
+                             (["logs", "ctr", "--help"], "Usage: podwisp logs")):
+            r = subprocess.run([sys.executable, "podwisp.py", *argv],
+                               capture_output=True, text=True, env=env,
+                               timeout=60)
+            self.assertEqual(r.returncode, 0, (argv, r.stderr))
+            self.assertIn(needle, r.stdout)

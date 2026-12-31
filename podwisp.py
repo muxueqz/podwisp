@@ -32,7 +32,9 @@ from lib.commands.container import _container_id, _port_bindings, _ps_status, \
     _resolve_container_path, _rfc3339, _tmpl_eval, cmd_container, cmd_cp, \
     cmd_exec, cmd_inspect, cmd_kill, cmd_logs, cmd_port, cmd_ps, cmd_rename, \
     cmd_restart, cmd_rm, cmd_run, cmd_start, cmd_stop, cmd_top, cmd_wait, \
-    _parse_network_opts, parse_mount, parse_mount_string, parse_run_args  # noqa: E402,F401
+    _parse_network_opts, parse_mount, parse_mount_string, parse_run_args, \
+    RUN_VALUE_OPTS, RUN_BOOL_OPTS, RUN_MULTI_OPTS, RUN_UNKNOWN_VALUE_OPTS, \
+    EXEC_VALUE_OPTS, EXEC_BOOL_OPTS  # noqa: E402,F401
 from lib.net import NetworkError  # noqa: E402
 from lib.util import dir_size, human_size, read_tail_lines, shq, wait_until
 from lib.runtime import ContainerRuntime, NoSuchContainerError, \
@@ -321,6 +323,32 @@ def resolve_host(argv: list):
     return os.environ.get("PODWISP_SOCKET", ""), argv
 
 
+def _wants_command_help(cmd: str, rest: list) -> bool:
+    """Should this invocation print podwisp's own help instead of running?
+
+    For run/create/exec, tokens after the image/container belong to the
+    container command (e.g. `exec ctr ls --help` must pass --help to ls),
+    so only -h/--help seen before the first positional counts. Other
+    commands keep the tolerant rule: -h/--help anywhere."""
+    if not rest:
+        return False
+    if cmd in ("run", "create"):
+        opts, _pos = _parse_simple_flags(
+            cmd, rest, value_opts=RUN_VALUE_OPTS,
+            bool_opts=RUN_BOOL_OPTS + ("h", "help"),
+            multi_opts=RUN_MULTI_OPTS, stop_at_first_pos=True,
+            ignore_unknown=True, unknown_value_opts=RUN_UNKNOWN_VALUE_OPTS)
+        return bool(opts.get("h") or opts.get("help"))
+    if cmd == "exec":
+        opts, _pos = _parse_simple_flags(
+            cmd, rest, value_opts=EXEC_VALUE_OPTS,
+            bool_opts=EXEC_BOOL_OPTS + ("h", "help"),
+            multi_opts=("e", "env"), stop_at_first_pos=True,
+            ignore_unknown=True)
+        return bool(opts.get("h") or opts.get("help"))
+    return "--help" in rest or "-h" in rest
+
+
 def main():
     # Client mode: -H/--host must be intercepted before argparse (argparse
     # rejects unknown options)
@@ -350,10 +378,10 @@ def main():
         return 0
 
     # Subcommand-level help: podwisp <command> --help
-    if "--help" in args.rest or "-h" in args.rest:
-        if args.command in COMMAND_USAGE:
-            print_command_help(args.command)
-            return 0
+    if args.command in COMMAND_USAGE and _wants_command_help(args.command,
+                                                             args.rest):
+        print_command_help(args.command)
+        return 0
 
     # Client mode: explicit -H/--host, or the PODWISP_SOCKET environment
     # variable; the serve command itself always runs locally

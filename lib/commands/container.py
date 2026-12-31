@@ -28,6 +28,20 @@ def _parse_network_opts(spec: str):
     return (netname or "host"), aliases
 
 
+RUN_VALUE_OPTS = ("name", "network", "net", "entrypoint", "label",
+                   "mount", "v", "volume", "p", "publish", "e", "env",
+                   "w", "workdir", "hostname", "pod")
+RUN_BOOL_OPTS = ("d", "detach", "rm", "it", "ti", "t", "i", "tty",
+                 "interactive")
+RUN_MULTI_OPTS = ("label", "mount", "v", "volume", "p", "publish",
+                  "e", "env")
+RUN_UNKNOWN_VALUE_OPTS = ("user", "memory", "cpus", "restart",
+                          "stop-signal", "stop-timeout", "health-cmd",
+                          "health-interval", "label-file")
+EXEC_VALUE_OPTS = ("e", "env", "w", "workdir")
+EXEC_BOOL_OPTS = ("it", "ti", "i", "t", "d", "interactive", "tty")
+
+
 def parse_run_args(argv: list) -> dict:
     """Parse run/create flags table-style. Options are parsed only up to
     the image name; everything after the image belongs to the container
@@ -42,17 +56,10 @@ def parse_run_args(argv: list) -> dict:
     ordered = []
     opts, pos = _parse_simple_flags(
         "run", argv,
-        value_opts=("name", "network", "net", "entrypoint", "label",
-                    "mount", "v", "volume", "p", "publish", "e", "env",
-                    "w", "workdir", "hostname", "pod"),
-        bool_opts=("d", "detach", "rm", "it", "ti", "t", "i", "tty",
-                   "interactive"),
-        multi_opts=("label", "mount", "v", "volume", "p", "publish",
-                    "e", "env"),
+        value_opts=RUN_VALUE_OPTS, bool_opts=RUN_BOOL_OPTS,
+        multi_opts=RUN_MULTI_OPTS,
         stop_at_first_pos=True, ignore_unknown=True,
-        unknown_value_opts=("user", "memory", "cpus", "restart",
-                            "stop-signal", "stop-timeout", "health-cmd",
-                            "health-interval", "label-file"),
+        unknown_value_opts=RUN_UNKNOWN_VALUE_OPTS,
         order=ordered)
     args["detach"] = bool(_opt(opts, "d", "detach"))
     args["rm"] = bool(opts.get("rm"))
@@ -352,9 +359,8 @@ def cmd_kill(rt: ContainerRuntime, store: Store, args):
 def cmd_exec(rt: ContainerRuntime, store: Store, args):
     opts, pos = _parse_simple_flags(
         "exec", args.rest or [],
-        value_opts=("e", "env", "w", "workdir"), multi_opts=("e", "env"),
-        bool_opts=("it", "ti", "i", "t", "d", "interactive", "tty"),
-        stop_at_first_pos=True)
+        value_opts=EXEC_VALUE_OPTS, multi_opts=("e", "env"),
+        bool_opts=EXEC_BOOL_OPTS, stop_at_first_pos=True)
     if not pos:
         die_usage("exec", "container required")
     env = opts.get("e") or opts.get("env")
