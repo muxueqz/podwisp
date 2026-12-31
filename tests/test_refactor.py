@@ -1023,3 +1023,21 @@ class TestRefIndex(unittest.TestCase):
         store.delete_ref_file("a_b:1")
         self.assertEqual(store.list_refs(), {})
         self.assertEqual(store._refs_index(), {})
+
+
+class TestExecFlagParsing(unittest.TestCase):
+    def test_exec_stops_at_container(self):
+        import argparse as _ap
+        seen = {}
+
+        class FakeRT:
+            def exec(self, name, command, env=None, workdir=None):
+                seen.update(name=name, command=command, env=env, workdir=workdir)
+                return 7
+
+        rc = podwisp.cmd_exec(FakeRT(), None, _ap.Namespace(
+            command="exec",
+            rest=["-it", "-e", "A=1", "-w", "/app", "web", "sh", "-c", "true"]))
+        self.assertEqual(rc, 7)
+        self.assertEqual(seen, {"name": "web", "command": ["sh", "-c", "true"],
+                                "env": ["A=1"], "workdir": "/app"})

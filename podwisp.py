@@ -364,7 +364,7 @@ def cmd_inspect(rt: ContainerRuntime, store: Store, args):
     return 0
 
 
-def _parse_simple_flags(cmd, rest, value_opts=(), bool_opts=(), multi_opts=()):
+def _parse_simple_flags(cmd, rest, value_opts=(), bool_opts=(), multi_opts=(), stop_at_first_pos=False):
     """Shared tolerant flag parsing for simple podman-style commands.
 
     value_opts/bool_opts: option names without dashes ("t", "time").
@@ -414,6 +414,9 @@ def _parse_simple_flags(cmd, rest, value_opts=(), bool_opts=(), multi_opts=()):
                 die_usage(cmd, f"Unknown option: {a}")
         else:
             pos.append(a)
+            if stop_at_first_pos:
+                pos.extend(rest[i + 1:])
+                break
         i += 1
     return opts, pos
 
@@ -743,33 +746,16 @@ def cmd_kill(rt: ContainerRuntime, store: Store, args):
 
 
 def cmd_exec(rt: ContainerRuntime, store: Store, args):
-    rest = args.rest
-    env = []
-    workdir = None
-    i = 0
-    while i < len(rest):
-        a = rest[i]
-        if a in ("-e", "--env"):
-            i += 1
-            env.append(rest[i])
-        elif a.startswith("--env="):
-            env.append(a.split("=", 1)[1])
-        elif a in ("-w", "--workdir"):
-            i += 1
-            workdir = rest[i]
-        elif a.startswith("--workdir="):
-            workdir = a.split("=", 1)[1]
-        elif a in ("-it", "-ti", "-i", "-t", "-d", "--interactive", "--tty"):
-            pass
-        elif a.startswith("-") and a != "--":
-            die_usage("exec", f"Unknown option: {a}")
-        else:
-            break
-        i += 1
-    rest = rest[i:]
-    if not rest:
+    opts, pos = _parse_simple_flags(
+        "exec", args.rest or [],
+        value_opts=("e", "env", "w", "workdir"), multi_opts=("e", "env"),
+        bool_opts=("it", "ti", "i", "t", "d", "interactive", "tty"),
+        stop_at_first_pos=True)
+    if not pos:
         die_usage("exec", "container required")
-    name, command = rest[0], rest[1:]
+    env = opts.get("e") or opts.get("env")
+    workdir = _opt(opts, "w", "workdir")
+    name, command = pos[0], pos[1:]
     return rt.exec(name, command, env=env or None, workdir=workdir)
 
 
@@ -1271,45 +1257,17 @@ def cmd_logs(rt: ContainerRuntime, store: Store, args):
     import re
     import time
     from datetime import datetime
-    rest = args.rest
-    tail = None
-    follow = False
-    latest = False
-    since = None
-    until = None
-    timestamps = False
-    names = []
-    i = 0
-    while i < len(rest):
-        a = rest[i]
-        if a in ("-f", "--follow"):
-            follow = True
-        elif a in ("--tail", "-n"):
-            i += 1
-            tail = rest[i]
-        elif a.startswith("--tail="):
-            tail = a.split("=", 1)[1]
-        elif a in ("-l", "--latest"):
-            latest = True
-        elif a in ("-t", "--timestamps"):
-            timestamps = True
-        elif a == "--since":
-            i += 1
-            since = rest[i]
-        elif a.startswith("--since="):
-            since = a.split("=", 1)[1]
-        elif a == "--until":
-            i += 1
-            until = rest[i]
-        elif a.startswith("--until="):
-            until = a.split("=", 1)[1]
-        elif a in ("--names", "--color", "--details"):
-            pass  # accepted: v1 output is a merged line stream
-        elif a.startswith("-") and a != "--":
-            die_usage("logs", f"Unknown option: {a}")
-        else:
-            names.append(a)
-        i += 1
+    opts, names = _parse_simple_flags(
+        "logs", args.rest or [],
+        value_opts=("tail", "n", "since", "until"),
+        bool_opts=("f", "follow", "l", "latest", "t", "timestamps",
+                   "names", "color", "details"))
+    tail = _opt(opts, "tail", "n")
+    follow = bool(_opt(opts, "f", "follow"))
+    latest = bool(_opt(opts, "l", "latest"))
+    timestamps = bool(_opt(opts, "t", "timestamps"))
+    since = _opt(opts, "since")
+    until = _opt(opts, "until")
 
     ts_re = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?"
                        r"(?:Z|[+-]\d{2}:\d{2})) (.*)$")
