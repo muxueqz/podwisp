@@ -11,11 +11,11 @@ Design:
   are also accepted.
 """
 
-import argparse
 import json
 import os
 import re
 import socket
+import subprocess
 import sys
 import platform
 import threading
@@ -47,6 +47,35 @@ API_VERSION = "1.41"
 
 def _strip_version(path: str) -> str:
     return re.sub(r"^/v[0-9.]+", "", path)
+
+
+def _cli_entry() -> str:
+    """Path to run the podwisp CLI as a child process (works for source
+    checkouts, pip installs and the zipapp)."""
+    import podwisp
+    f = getattr(podwisp, "__file__", None)
+    if f and os.path.isfile(f):
+        return f
+    argv0 = sys.argv[0] if sys.argv else ""
+    if argv0 and os.path.isfile(argv0):
+        return os.path.abspath(argv0)
+    return f or "podwisp"
+
+
+def run_cli_argv(argv: list) -> dict:
+    """Execute one CLI command in a child process and return
+    {rc, stdout, stderr}. Child-process isolation replaces the old
+    in-process sys.stdout redirect + process-wide lock: output capture is
+    per request (no global state), read-only remote commands run
+    concurrently, and subprocess-spawned output inside commands is
+    captured correctly too."""
+    try:
+        ret = subprocess.run(
+            [sys.executable, _cli_entry(), *argv],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        return {"rc": ret.returncode, "stdout": ret.stdout, "stderr": ret.stderr}
+    except Exception as e:  # pragma: no cover - entry missing etc.
+        return {"rc": 1, "stdout": "", "stderr": f"internal error: {e}"}
 
 
 class ApiHandler(BaseHTTPRequestHandler):
@@ -92,42 +121,20 @@ class ApiHandler(BaseHTTPRequestHandler):
         })
 
     def _cli_route(self):
-        with self.runtime_lock():
-            self._cli_route_inner()
-
-    def _cli_route_inner(self):
         """Generic CLI remote-exec endpoint: {argv:[...]} -> {rc, stdout, stderr}.
 
-        Reuses podwisp.py's command dispatch, redirecting stdout/stderr and
-        catching SystemExit (die() exiting in a thread would kill the serve
-        process).
+        Each request runs in its own child process (see run_cli_argv), so
+        no process-wide lock is needed: concurrent requests (including a
+        long `logs -f`) do not block each other; state writes are already
+        serialized by ContainerState's flock.
         """
-        import io
         length = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(length) or b"{}")
         argv = body.get("argv", [])
         if not argv or argv[0] == "serve":
             self._json(400, {"message": "serve cannot run remotely"})
             return
-        out, err = io.StringIO(), io.StringIO()
-        old = sys.stdout, sys.stderr
-        sys.stdout, sys.stderr = out, err
-        err_out = ""
-        rc = 1
-        try:
-            import podwisp
-            ns = argparse.Namespace(version=False,
-                                    command=argv[0], rest=argv[1:])
-            rc = podwisp.run_handler(ns, runtime=self.runtime, store=self.store,
-                                     capture=True)
-        except SystemExit as e:
-            rc = e.code if isinstance(e.code, int) else 0
-        except Exception as e:
-            rc, err_out = 1, f"internal error: {e}"
-        finally:
-            sys.stdout, sys.stderr = old
-        self._json(200, {"rc": rc, "stdout": out.getvalue(),
-                         "stderr": err_out or err.getvalue()})
+        self._json(200, run_cli_argv(argv))
 
     def _route(self):
         path = _strip_version(self.path.split("?")[0])

@@ -1474,3 +1474,55 @@ class TestLegacyBundleMigration(unittest.TestCase):
             json.dump({"image": "sha256:x"}, f)
         self.assertEqual(st.import_legacy_bundles(os.path.join(tmp, "bundles")), 0)
         self.assertEqual(sorted(st.load()), ["web"])
+
+
+class TestServeCliSubprocess(unittest.TestCase):
+    def test_run_cli_argv_version(self):
+        import podwisp_serve
+        env = dict(os.environ, HOME=_test_tmp(), XDG_RUNTIME_DIR=_test_tmp())
+        with mock.patch.dict(os.environ, env):
+            res = podwisp_serve.run_cli_argv(["version"])
+        self.assertEqual(res["rc"], 0)
+        self.assertIn("podwisp version", res["stdout"])
+        self.assertEqual(res["stderr"], "")
+
+    def test_serve_cli_endpoint_concurrent_requests(self):
+        import http.client
+        import podwisp_serve
+        import threading as _th
+        tmp = _test_tmp()
+        store = Store(tmp)
+        # minimal fake runtime so server init does not probe overlay
+        srv = podwisp_serve.UnixHTTPServer(
+            os.path.join(tmp, "s.sock"), runtime=object(), store=store)
+        t = _th.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05})
+        t.daemon = True
+        t.start()
+        try:
+            class _Conn(http.client.HTTPConnection):
+                def __init__(self, path):
+                    super().__init__("localhost")
+                    self.unix_path = path
+                def connect(self):
+                    import socket as _s
+                    self.sock = _s.socket(_s.AF_UNIX, _s.SOCK_STREAM)
+                    self.sock.connect(self.unix_path)
+            results = []
+            def call(i):
+                c = _Conn(os.path.join(tmp, "s.sock"))
+                c.request("POST", "/podwisp/cli",
+                          body=json.dumps({"argv": ["version"]}),
+                          headers={"Content-Type": "application/json"})
+                resp = c.getresponse()
+                results.append(json.loads(resp.read()))
+                c.close()
+            threads = [_th.Thread(target=call, args=(i,)) for i in range(4)]
+            with mock.patch.dict(os.environ, {"HOME": tmp, "XDG_RUNTIME_DIR": tmp}):
+                for th in threads: th.start()
+                for th in threads: th.join(20)
+            self.assertEqual(len(results), 4)
+            self.assertTrue(all(r["rc"] == 0 for r in results))
+            self.assertTrue(all("podwisp version" in r["stdout"] for r in results))
+        finally:
+            srv.shutdown()
+            srv.server_close()
