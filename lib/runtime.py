@@ -954,6 +954,11 @@ class ContainerRuntime:
             print(f"Error: container state missing ({rootfs}); state may have "
                   f'been wiped — recreate with "podwisp run"', file=sys.stderr)
             return 125
+        if not command:
+            # podman order: container existence/state first, then command
+            print("Error: must provide a non-empty command to start an exec "
+                  "session: invalid argument", file=sys.stderr)
+            return 125
         workdir = workdir or meta.get("cwd") or "/"
 
         # Env: image Env + exec env (the latter wins)

@@ -1730,3 +1730,62 @@ class TestHelpPosition(unittest.TestCase):
                                timeout=60)
             self.assertEqual(r.returncode, 0, (argv, r.stderr))
             self.assertIn(needle, r.stdout)
+
+
+class TestExecWithoutCommand(unittest.TestCase):
+    def test_exec_no_args_podman_message(self):
+        import argparse as _ap
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as cm:
+                podwisp.cmd_exec(object(), None, _ap.Namespace(
+                    command="exec", rest=[]))
+        self.assertEqual(cm.exception.code, 125)
+        self.assertIn("exec requires the name or ID of a container", err.getvalue())
+
+    def test_runtime_exec_empty_command_clean_error(self):
+        import contextlib
+        import io
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        rt = _fake_runtime(tmp)
+        meta = {"name": "web", "image": "", "status": "running",
+                "network": "host", "aliases": [], "mounts": []}
+        rt.state.put("web", meta)
+        os.makedirs(os.path.join(rt.bundles, "web", "rootfs"))
+        err = io.StringIO()
+        out = io.StringIO()
+        with mock.patch("subprocess.run") as m, mock.patch("subprocess.Popen") as mp:
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+                rc = rt.exec("web", [])
+        self.assertEqual(rc, 125)
+        self.assertIn("must provide a non-empty command to start an exec session",
+                      err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertEqual(out.getvalue(), "")
+        m.assert_not_called()
+        mp.assert_not_called()
+
+    def test_runtime_exec_missing_container_takes_precedence(self):
+        import contextlib
+        import io
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        rt = _fake_runtime(tmp)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = rt.exec("ghost", [])
+        self.assertEqual(rc, 125)
+        self.assertIn('no container with name or ID "ghost" found', err.getvalue())
+
+    def test_cli_exec_ghost_no_command(self):
+        import subprocess
+        import sys
+        env = dict(os.environ)
+        env["HOME"] = _test_tmp()
+        env["XDG_RUNTIME_DIR"] = _test_tmp()
+        r = subprocess.run([sys.executable, "podwisp.py", "exec", "ghost"],
+                           capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(r.returncode, 125)
+        self.assertIn('no container with name or ID "ghost" found', r.stderr)
+        self.assertNotIn("Traceback", r.stderr)

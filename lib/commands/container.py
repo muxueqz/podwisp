@@ -9,7 +9,7 @@ import sys
 
 from lib import engine
 from lib.cliutil import _for_each_name, _normalize_signal, _opt, \
-    _parse_simple_flags, _parse_timeout, die, die_usage, group_sub, \
+    _parse_simple_flags, _parse_timeout, die, die_error, die_usage, group_sub, \
     no_such_container, rel_time
 from lib.runtime import ContainerRuntime, RuntimeError_
 from lib.store import Store
@@ -362,7 +362,8 @@ def cmd_exec(rt: ContainerRuntime, store: Store, args):
         value_opts=EXEC_VALUE_OPTS, multi_opts=("e", "env"),
         bool_opts=EXEC_BOOL_OPTS, stop_at_first_pos=True)
     if not pos:
-        die_usage("exec", "container required")
+        die_error("exec requires the name or ID of a container or the "
+                  "--latest or --cidfile flag")
     env = opts.get("e") or opts.get("env")
     workdir = _opt(opts, "w", "workdir")
     name, command = pos[0], pos[1:]
