@@ -227,34 +227,18 @@ def _ps_status(status: str, created: str) -> str:
 
 
 def cmd_ps(rt: ContainerRuntime, store: Store, args):
-    rest = args.rest
-    fmt = None
+    opts, _pos = _parse_simple_flags(
+        "ps", args.rest or [], value_opts=("f", "format", "filter"),
+        bool_opts=("a", "all", "q", "quiet"), multi_opts=("filter",))
+    fmt = _opt(opts, "f", "format")
+    if fmt is None and _opt(opts, "q", "quiet"):
+        fmt = "{{.ID}}"
+    all_ = bool(_opt(opts, "a", "all"))
     filters = {}
-    all_ = False
-    i = 0
-    while i < len(rest):
-        a = rest[i]
-        if a.startswith("--format="):
-            fmt = a.split("=", 1)[1]
-        elif a in ("-f", "--format"):
-            i += 1
-            fmt = rest[i]
-        elif a.startswith("--filter"):
-            if "=" in a:
-                val = a.split("=", 1)[1]
-            else:
-                i += 1
-                val = rest[i]
-            k, _, v = val.partition("=")
-            if k == "label":
-                filters[v.partition("=")[0]] = v.partition("=")[2]
-        elif a in ("-a", "--all"):
-            all_ = True
-        elif a in ("-q", "--quiet"):
-            fmt = "{{.ID}}" if fmt is None else fmt
-        elif a.startswith("-") and a != "--":
-            die_usage("ps", f"Unknown option: {a}")
-        i += 1
+    for val in opts.get("filter", []):
+        k, _, v = val.partition("=")
+        if k == "label":
+            filters[v.partition("=")[0]] = v.partition("=")[2]
 
     rows = []
     for entry in engine.list_containers(rt):
@@ -318,34 +302,12 @@ def _rfc3339(ts):
 
 
 def cmd_inspect(rt: ContainerRuntime, store: Store, args):
-    import re
-    rest = args.rest
-    fmt = None
-    typ = None
-    names = []
-    i = 0
-    while i < len(rest):
-        a = rest[i]
-        if a.startswith("--format="):
-            fmt = a.split("=", 1)[1]
-        elif a in ("-f", "--format"):
-            i += 1
-            fmt = rest[i]
-        elif a.startswith("--type="):
-            typ = a.split("=", 1)[1]
-        elif a in ("-t", "--type"):
-            # podman-compose form: inspect -t image -f {{.Id}} <name>
-            i += 1
-            typ = rest[i]
-        elif a.startswith("-t"):
-            typ = a[2:]
-        elif a in ("-a", "--all", "-s", "--size", "-l", "--latest"):
-            pass  # accepted: inspect needs explicit names anyway
-        elif a.startswith("-") and a != "--":
-            die_usage("inspect", f"Unknown option: {a}")
-        else:
-            names.append(a)
-        i += 1
+    opts, names = _parse_simple_flags(
+        "inspect", args.rest or [],
+        value_opts=("f", "format", "t", "type"),
+        bool_opts=("a", "all", "s", "size", "l", "latest"))
+    fmt = _opt(opts, "f", "format")
+    typ = _opt(opts, "t", "type")
 
     if not names:
         die_usage("inspect", "at least one name is required")
@@ -402,7 +364,7 @@ def cmd_inspect(rt: ContainerRuntime, store: Store, args):
     return 0
 
 
-def _parse_simple_flags(cmd, rest, value_opts=(), bool_opts=()):
+def _parse_simple_flags(cmd, rest, value_opts=(), bool_opts=(), multi_opts=()):
     """Shared tolerant flag parsing for simple podman-style commands.
 
     value_opts/bool_opts: option names without dashes ("t", "time").
@@ -411,6 +373,13 @@ def _parse_simple_flags(cmd, rest, value_opts=(), bool_opts=()):
     the used spelling (no dashes) to its value / True. Unknown options and
     missing values are usage errors (exit 125), never IndexError."""
     opts, pos = {}, []
+
+    def _put(name, val):
+        if name in multi_opts:
+            opts.setdefault(name, []).append(val)
+        else:
+            opts[name] = val
+
     i = 0
     while i < len(rest):
         a = rest[i]
@@ -425,7 +394,7 @@ def _parse_simple_flags(cmd, rest, value_opts=(), bool_opts=()):
                     if i >= len(rest):
                         die_usage(cmd, f"{a} requires a value")
                     val = rest[i]
-                opts[name] = val
+                _put(name, val)
             elif name in bool_opts and not eq:
                 opts[name] = True
             else:
@@ -436,9 +405,9 @@ def _parse_simple_flags(cmd, rest, value_opts=(), bool_opts=()):
                 i += 1
                 if i >= len(rest):
                     die_usage(cmd, f"{a} requires a value")
-                opts[name] = rest[i]
+                _put(name, rest[i])
             elif len(name) > 1 and name[0] in value_opts:
-                opts[name[0]] = name[1:]
+                _put(name[0], name[1:])
             elif name in bool_opts:
                 opts[name] = True
             else:
@@ -497,22 +466,11 @@ def rel_time(ts: float) -> str:
 
 
 def cmd_images(rt: ContainerRuntime, store: Store, args):
-    rest = args.rest
-    fmt = None
-    quiet = False
-    i = 0
-    while i < len(rest):
-        a = rest[i]
-        if a.startswith("--format="):
-            fmt = a.split("=", 1)[1]
-        elif a in ("--format",):
-            i += 1
-            fmt = rest[i]
-        elif a in ("-q", "--quiet"):
-            quiet = True
-        elif a.startswith("-") and a != "--":
-            die_usage("images", f"Unknown option: {a}")
-        i += 1
+    opts, _pos = _parse_simple_flags(
+        "images", args.rest or [], value_opts=("format",),
+        bool_opts=("q", "quiet"))
+    fmt = _opt(opts, "format")
+    quiet = bool(_opt(opts, "q", "quiet"))
     def parse_ref_display(fn):
         """ref filename -> (repository, tag display).
 
@@ -602,22 +560,10 @@ def cmd_rmi(rt: ContainerRuntime, store: Store, args):
     the shared layer pool and is kept on image deletion.
     """
     import shutil as _shutil
-    rest = args.rest
-    force = False
-    all_ = False
-    refs = []
-    i = 0
-    while i < len(rest):
-        a = rest[i]
-        if a in ("-f", "--force"):
-            force = True
-        elif a in ("-a", "--all"):
-            all_ = True
-        elif a.startswith("-") and a != "--":
-            die_usage("rmi", f"Unknown option: {a}")
-        else:
-            refs.append(a)
-        i += 1
+    opts, refs = _parse_simple_flags(
+        "rmi", args.rest or [], bool_opts=("f", "force", "a", "all"))
+    force = bool(_opt(opts, "f", "force"))
+    all_ = bool(_opt(opts, "a", "all"))
 
     used = {}
     for cname, meta in rt.list().items():
@@ -829,17 +775,9 @@ def cmd_exec(rt: ContainerRuntime, store: Store, args):
 
 def cmd_version(rt: ContainerRuntime, store: Store, args):
     """podman version subset: plain text plus a small --format subset."""
-    fmt = None
-    rest = args.rest or []
-    i = 0
-    while i < len(rest):
-        a = rest[i]
-        if a.startswith("--format="):
-            fmt = a.split("=", 1)[1]
-        elif a in ("-f", "--format"):
-            i += 1
-            fmt = rest[i]
-        i += 1
+    opts, _pos = _parse_simple_flags(
+        "version", args.rest or [], value_opts=("f", "format"))
+    fmt = _opt(opts, "f", "format")
     if fmt == "json":
         info = {"Client": {"Version": VERSION, "APIVersion": "1.40.0"},
                 "Server": {"Version": VERSION, "APIVersion": "1.40.0"}}
