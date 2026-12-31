@@ -1451,3 +1451,29 @@ class TestStatePeekFastPath(unittest.TestCase):
         for i in range(10):
             self.assertIsNotNone(rt.get_shared(f"c{i}"))
         self.assertEqual(calls, [])
+
+
+class TestLegacyBundleMigration(unittest.TestCase):
+    def test_imports_bundle_metas_when_containers_json_missing(self):
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        bundle = os.path.join(tmp, "bundles", "old1")
+        os.makedirs(bundle)
+        with open(os.path.join(bundle, "meta.json"), "w") as f:
+            json.dump({"image": "sha256:x", "network": "host"}, f)
+        st = ContainerState(tmp)
+        n = st.import_legacy_bundles(os.path.join(tmp, "bundles"))
+        self.assertEqual(n, 1)
+        data = st.load()
+        self.assertEqual(data["old1"]["name"], "old1")
+        self.assertEqual(data["old1"]["image"], "sha256:x")
+
+    def test_noop_when_containers_json_exists(self):
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        st = ContainerState(tmp)
+        st.put("web", {"name": "web"})
+        bundle = os.path.join(tmp, "bundles", "ghost")
+        os.makedirs(bundle)
+        with open(os.path.join(bundle, "meta.json"), "w") as f:
+            json.dump({"image": "sha256:x"}, f)
+        self.assertEqual(st.import_legacy_bundles(os.path.join(tmp, "bundles")), 0)
+        self.assertEqual(sorted(st.load()), ["web"])

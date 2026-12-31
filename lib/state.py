@@ -105,6 +105,30 @@ class ContainerState:
                 return self._cache_data
         return {}
 
+    def import_legacy_bundles(self, bundles_dir: str) -> int:
+        """One-time migration: when containers.json is absent but bundles
+        still carry old per-bundle meta.json files, rebuild the table from
+        them. Returns the number of imported containers (0 = nothing done).
+        No-op when containers.json exists or bundles have no meta."""
+        if os.path.exists(self.path) or not os.path.isdir(bundles_dir):
+            return 0
+        imported = {}
+        for fname in sorted(os.listdir(bundles_dir)):
+            mpath = os.path.join(bundles_dir, fname, "meta.json")
+            if not os.path.isfile(mpath):
+                continue
+            try:
+                with open(mpath) as f:
+                    meta = json.load(f)
+            except (OSError, ValueError):
+                continue
+            if isinstance(meta, dict):
+                meta.setdefault("name", fname)
+                imported[fname] = meta
+        if imported:
+            self.save(imported)
+        return len(imported)
+
     def save(self, ctrs: dict):
         atomic_write_json(self.path, ctrs, indent=2)
         with self._cache_lock:

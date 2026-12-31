@@ -82,6 +82,7 @@ class ContainerRuntime:
         os.makedirs(self.bundles, exist_ok=True)
         self.state = ContainerState(self.run_root)
         self.containers_file = self.state.path
+        self.state.import_legacy_bundles(self.bundles)
         self.overlay_ok = self._probe_overlay_cached()
 
     # ---------- Metadata ----------
