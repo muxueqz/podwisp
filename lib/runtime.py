@@ -162,7 +162,19 @@ class ContainerRuntime:
             net.refresh_aardvark(self.run_root, nname, entries)
 
     def get(self, name: str):
-        return self._load_containers().get(name)
+        ctrs = self._load_containers()
+        if name in ctrs:
+            return ctrs[name]
+        # Unique prefix match for the podman-like ids shown by ps (12/64 hex
+        # of sha256(name)); plain names never prefix-resolve, so a typo can
+        # never hit an unintended container
+        if len(name) >= 12 and all(c in "0123456789abcdef" for c in name):
+            import hashlib
+            hits = [k for k in ctrs
+                    if hashlib.sha256(k.encode()).hexdigest().startswith(name)]
+            if len(hits) == 1:
+                return ctrs[hits[0]]
+        return None
 
     def list(self):
         return self._load_containers()
@@ -776,6 +788,9 @@ class ContainerRuntime:
         if not meta:
             print(f"Error: {no_such_container_msg(name)}", file=sys.stderr)
             return 125
+        # A ps-shown hex id prefix may have resolved here; the bundle, crun
+        # state and netns paths are all keyed by the real container name
+        name = meta.get("name") or name
         bundle = os.path.join(self.bundles, name)
         rootfs = os.path.join(bundle, "rootfs")
         if not os.path.isdir(rootfs):

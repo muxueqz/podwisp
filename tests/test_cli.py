@@ -104,5 +104,21 @@ class TestInspectHelpers(unittest.TestCase):
         self.assertEqual(cm.exception.code, 125)
 
 
+class TestPsHelpers(unittest.TestCase):
+    def test_container_id_stable(self):
+        a = podwisp._container_id("web-1")
+        self.assertEqual(a, podwisp._container_id("web-1"))
+        self.assertNotEqual(a, podwisp._container_id("web-2"))
+        self.assertRegex(a, r"^[0-9a-f]{64}$")
+
+    def test_ps_status(self):
+        self.assertEqual(podwisp._ps_status("running", "1 day ago"), "Up 1 day")
+        self.assertEqual(podwisp._ps_status("running", "-"), "Up")
+        self.assertEqual(podwisp._ps_status("stopped", "1 day ago"),
+                         "Exited 1 day ago")
+        self.assertEqual(podwisp._ps_status("stopped", "-"), "Exited")
+        self.assertEqual(podwisp._ps_status("created", "-"), "created")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -263,6 +263,24 @@ def cmd_run(rt: ContainerRuntime, store: Store, args, create_only=False):
     return 0
 
 
+def _container_id(name: str) -> str:
+    """Stable podman-like container id: sha256 of the name (64 hex)."""
+    import hashlib
+    return hashlib.sha256(name.encode()).hexdigest()
+
+
+def _ps_status(status: str, created: str) -> str:
+    """podman-style STATUS column: 'Up 1 day' / 'Exited 1 day ago'.
+
+    The exit code is not tracked, so the Exited form omits it."""
+    up = created[:-4] if created.endswith(" ago") else created
+    if status == "running":
+        return f"Up {up}" if created != "-" else "Up"
+    if status in ("stopped", "exited"):
+        return f"Exited {created}" if created != "-" else "Exited"
+    return status
+
+
 def cmd_ps(rt: ContainerRuntime, store: Store, args):
     rest = args.rest
     fmt = None
@@ -306,14 +324,13 @@ def cmd_ps(rt: ContainerRuntime, store: Store, args):
         created = rel_time(meta["created_at"]) if meta.get("created_at") else "-"
         ports = " ".join(meta.get("ports") or []) or "-"
         rows.append({
-            "Id": name,
+            "Id": _container_id(name),
             "Names": [name],
             "Image": meta.get("image_ref") or meta["image"],
             "Command": (" ".join(command)[:40] or "-") if command else "-",
             "CreatedAt": created,
             "State": status,
-            "Status": (f"Up {created}" if created != "-" else "Up")
-                      if status == "running" else status,
+            "Status": _ps_status(status, created),
             "Exited": status not in ("running", "created"),
             "Ports": ports,
             "Labels": labels,
@@ -323,21 +340,20 @@ def cmd_ps(rt: ContainerRuntime, store: Store, args):
         return
     if fmt:
         import re
-        def field(m):
-            key = m.group(1).lstrip(".")
-            for r in rows:
-                v = r.get(key if key != "ID" else "Id", "")
-                return v if not isinstance(v, list) else v[0]
-            return ""
         out = []
         for r in rows:
+            def field(m, _r=r):
+                # bound per row: the closure must see THIS row's values
+                key = m.group(1).lstrip(".")
+                v = _r.get(key if key != "ID" else "Id", "")
+                return v if not isinstance(v, list) else v[0]
             out.append(re.sub(r"\{\{(.*?)\}\}", field, fmt))
         print("\n".join(out))
         return
-    print(f"{'CONTAINER ID':<42}{'IMAGE':<24}{'COMMAND':<42}"
+    print(f"{'CONTAINER ID':<16}{'IMAGE':<24}{'COMMAND':<42}"
           f"{'CREATED':<20}{'STATUS':<24}{'PORTS':<20}{'NAMES'}")
     for r in rows:
-        print(f"{r['Names'][0]:<42}{r['Image'][:23]:<24}{r['Command'][:41]:<42}"
+        print(f"{r['Id'][:12]:<16}{r['Image'][:23]:<24}{r['Command'][:41]:<42}"
               f"{r['CreatedAt']:<20}{r['Status']:<24}{r['Ports']:<20}{r['Names'][0]}")
 
 
@@ -455,19 +471,22 @@ def cmd_inspect(rt: ContainerRuntime, store: Store, args):
     ctrs = rt.list()
     if fmt == "{{.State.Status}}":
         for name in names:
-            meta = ctrs.get(name)
-            status = rt.status(name) if meta else "unknown"
+            meta = rt.get(name)
+            status = rt.status(meta.get("name") or name) if meta else "unknown"
             print(status)
         return 0
     out = []
     for name in names:
-        meta = ctrs.get(name)
+        meta = rt.get(name)
         if not meta:
             no_such_container(name)
-        status = rt.status(name)
+        # ps-shown hex id prefixes resolve through rt.get; the crun state and
+        # bundle paths are keyed by the real container name
+        cname = meta.get("name") or name
+        status = rt.status(cname)
         pid = 0
         try:
-            st = json.loads(rt._crun("state", name, check=False).stdout
+            st = json.loads(rt._crun("state", cname, check=False).stdout
                             or "{}")
             pid = int(st.get("pid") or 0)
         except (ValueError, AttributeError, RuntimeError_):
