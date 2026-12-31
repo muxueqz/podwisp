@@ -1592,3 +1592,34 @@ class TestCommitSinglePass(unittest.TestCase):
         with open(os.path.join(store.image_dir(img_id), "rootfs", "f.txt")) as f:
             self.assertEqual(f.read(), "hello")
         self.assertFalse(os.path.exists(os.path.join(bundles, "commit-layer.tar")))
+
+
+class TestLogsStreaming(unittest.TestCase):
+    def test_logs_without_tail_streams_all_lines(self):
+        import argparse as _ap
+        import contextlib
+        import io
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        log_dir = os.path.join(tmp, "bundles", "web"); os.makedirs(log_dir)
+        log_path = os.path.join(log_dir, "container.log")
+        with open(log_path, "w") as f:
+            for i in range(200):
+                f.write(f"2026-01-01T00:00:{i % 60:02d}+00:00 line{i}\n")
+            f.write("2026-01-01T00:01:00+00:00 last-no-newline")
+
+        class FakeRT:
+            bundles = os.path.join(tmp, "bundles")
+            run_root = tmp
+            def get(self, n): return {"name": n}
+            def log_path(self, n): return log_path
+            def status(self, n): return "stopped"
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = podwisp.cmd_logs(FakeRT(), None, _ap.Namespace(
+                command="logs", rest=["--since", "1750000000", "-t", "web"]))
+        self.assertEqual(rc, 0)
+        lines = out.getvalue().splitlines()
+        self.assertEqual(len(lines), 201)
+        self.assertEqual(lines[-1], "2026-01-01T00:01:00+00:00 last-no-newline")
+        self.assertTrue(lines[0].endswith("line0"))

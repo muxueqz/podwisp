@@ -653,10 +653,12 @@ def cmd_logs(rt: ContainerRuntime, store: Store, args):
                 want *= 2
             sys.stdout.write("".join(prepared[-tail_n:]))
         else:
+            # stream line by line: no full-file read (constant memory)
             with open(log, "r", errors="replace") as f:
-                lines = f.read().splitlines(keepends=True)
-            out = [t for t in (prepare(l) for l in lines) if t is not None]
-            sys.stdout.write("".join(out))
+                for line in f:
+                    t = prepare(line)
+                    if t is not None:
+                        sys.stdout.write(t)
         sys.stdout.flush()
         pos = os.path.getsize(log)
     if not follow:
