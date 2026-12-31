@@ -21,9 +21,16 @@ def atomic_write_bytes(path: str, data: bytes):
     if d:
         os.makedirs(d, exist_ok=True)
     tmp = _unique_tmp(path)
-    with open(tmp, "wb") as f:
-        f.write(data)
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def atomic_write_json(path: str, obj, indent=None):

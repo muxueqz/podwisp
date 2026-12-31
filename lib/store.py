@@ -438,16 +438,31 @@ class Store:
         if os.path.isdir(os.path.join(img_dir, "rootfs")):
             return image_id
         tmp = img_dir + ".tmp." + uuid.uuid4().hex
+        raced = False
         try:
             copy_tree_fast(rootfs_src, os.path.join(tmp, "rootfs"))
             atomic_write_bytes(os.path.join(tmp, "config.json"),
                                json.dumps({"config": cfg}).encode())
             atomic_write_bytes(os.path.join(tmp, "manifest.json"),
                                b'{"podwispBuilt": true}')
-            os.replace(tmp, img_dir)
+            try:
+                os.replace(tmp, img_dir)
+            except OSError:
+                # lost a race with another process committing the same
+                # image_id: treat an existing rootfs as a cache hit
+                if os.path.isdir(os.path.join(img_dir, "rootfs")):
+                    raced = True
+                    shutil.rmtree(tmp, ignore_errors=True)
+                else:
+                    raise
         except BaseException:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
+        if raced:
+            # winner's config is on disk; do not cache our losing cfg
+            with self._cfg_lock:
+                self._cfg_cache.pop(image_id, None)
+            return image_id
         # refresh the config cache for the just-committed image
         cfg_path = os.path.join(img_dir, "config.json")
         try:

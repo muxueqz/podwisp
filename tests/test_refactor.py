@@ -773,3 +773,37 @@ class TestTemplateRenderRows(unittest.TestCase):
                 command="images", rest=["--format", "{{.Repository}} {{.Tag}}"]))
         self.assertEqual(out.getvalue().splitlines(),
                          ["img1 latest", "img2 latest"])
+
+
+class TestAtomicWriteAndCreateRace(unittest.TestCase):
+    def test_atomic_write_failure_cleans_tmp(self):
+        from lib.util import atomic_write_bytes
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        dest = os.path.join(tmp, "f.json")
+        with mock.patch("os.replace", side_effect=OSError("boom")):
+            with self.assertRaises(OSError):
+                atomic_write_bytes(dest, b"{}")
+        self.assertEqual(os.listdir(tmp), [])  # no .tmp.* leftovers
+
+    def test_create_image_losing_race_is_hit(self):
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        store = Store(tmp)
+        src = os.path.join(tmp, "src"); os.makedirs(src)
+        img_id = "sha256:" + "c" * 64
+        img_dir = store.image_dir(img_id)
+        real_replace = os.replace
+
+        def racing_replace(src_path, dst_path):
+            if os.path.abspath(dst_path) == os.path.abspath(img_dir):
+                os.makedirs(os.path.join(dst_path, "rootfs"), exist_ok=True)
+                with open(os.path.join(dst_path, "config.json"), "w") as f:
+                    f.write('{"config": {"Env": ["WINNER=1"]}}')
+                raise OSError("File exists")
+            return real_replace(src_path, dst_path)
+
+        with mock.patch("os.replace", side_effect=racing_replace):
+            got = store.create_image(src, {"Env": ["LOSER=1"]}, image_id=img_id)
+        self.assertEqual(got, img_id)
+        self.assertEqual(store.image_config(img_id)["config"]["Env"], ["WINNER=1"])
+        leftovers = [d for d in os.listdir(store.images) if ".tmp." in d]
+        self.assertEqual(leftovers, [])
