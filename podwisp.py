@@ -1069,13 +1069,6 @@ def cmd_build(rt: ContainerRuntime, store: Store, args):
     return 0
 
 
-def cmd_serve(rt: ContainerRuntime, store: Store, args):
-    from podwisp_serve import serve
-    socket_path = args.rest[0] if args.rest else "/tmp/ai-tmp/podwisp-20261229/serve.sock"
-    serve(socket_path, load_config())
-    return 0
-
-
 def cmd_volume(rt: ContainerRuntime, store: Store, args):
     """Real volume management: create/ls/rm/inspect (named volumes)."""
     import shutil
@@ -1638,12 +1631,6 @@ def _docker_config(inner: dict, diff_ids: list) -> dict:
     return cfg
 
 
-def _new_image(store: Store, rootfs_src: str, cfg: dict) -> str:
-    """Create an internal image from a rootfs tree + OCI config (shared
-    Store.create_image; id = sha256 of the config JSON)."""
-    return store.create_image(rootfs_src, cfg)
-
-
 def cmd_save(rt: ContainerRuntime, store: Store, args):
     """podman save: write images to a docker-archive tarball."""
     import hashlib
@@ -1733,7 +1720,7 @@ def cmd_load(rt: ContainerRuntime, store: Store, args):
                 if lf is None:
                     die_error(f"load: layer {layer} missing in archive")
                 store._apply_tar_stream(lf, rootfs)
-            img_id = _new_image(store, rootfs, cfg_inner)
+            img_id = store.create_image(rootfs, cfg_inner)
             shutil.rmtree(rootfs, ignore_errors=True)
             tags = entry.get("RepoTags") or []
             for tag in tags:
@@ -1779,7 +1766,7 @@ def cmd_import(rt: ContainerRuntime, store: Store, args):
     rootfs = tempfile.mkdtemp(prefix="podwisp-import-")
     with open(src, "rb") as f:
         store._apply_tar_stream(f, rootfs)
-    img_id = _new_image(store, rootfs, cfg)
+    img_id = store.create_image(rootfs, cfg)
     shutil.rmtree(rootfs, ignore_errors=True)
     if ref:
         store.write_ref(ref, img_id)
@@ -1834,7 +1821,7 @@ def cmd_commit(rt: ContainerRuntime, store: Store, args):
         store._apply_tar_stream(f, rootfs)
     os.unlink(tmp_tar)
     os.unlink(tmp_tar + ".done")
-    img_id = _new_image(store, rootfs, cfg)
+    img_id = store.create_image(rootfs, cfg)
     shutil.rmtree(rootfs, ignore_errors=True)
     if ref:
         store.write_ref(ref, img_id)
@@ -1993,7 +1980,6 @@ COMMANDS = {
     "system": cmd_system,
     "version": cmd_version,
     "build": cmd_build,
-    "serve": cmd_serve,
     "pod": cmd_passthrough,
     "network": cmd_network,
     "volume": cmd_volume,

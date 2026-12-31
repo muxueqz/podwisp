@@ -248,26 +248,6 @@ class ContainerRuntime:
 
     # ---------- Bundle construction ----------
 
-    def _unshare_run_cmd(self, bundle: str, crun_args: list) -> list:
-        """Rootless: mount the overlay inside a user+mount namespace, then
-        start crun.
-
-        The overlay mount needs privileges, but running as mapped root inside
-        a user namespace is enough. The mount happens in the mount namespace
-        inherited by crun and its children, living as long as the container
-        process.
-        """
-        ovl = overlay_opts(f"{self.store.image_dir(self._bundle_image(bundle))}/rootfs",
-                           f"{bundle}/upper", f"{bundle}/work")
-        crun_args = list(crun_args)
-        if self.overlay_ok:
-            inner = (f"mount -t overlay overlay -o {ovl} {bundle}/rootfs "
-                     f"&& exec {self.runtime} --root {self.run_root}/crun-root "
-                     f"{' '.join(crun_args)}")
-        else:
-            inner = f"exec {self.runtime} --root {self.run_root}/crun-root {' '.join(crun_args)}"
-        return ["unshare", "--user", "--map-root-user", "--mount", "--", "sh", "-c", inner]
-
     def _start_cmd(self, name: str, detach: bool) -> list:
         """Full start command: unshare(user+mount) → overlay → [netns wrap] → crun."""
         bundle = os.path.join(self.bundles, name)
@@ -343,11 +323,6 @@ class ContainerRuntime:
                 capture_output=True,
             )
         return ret.returncode == 0
-
-    def _bundle_image(self, bundle: str) -> str:
-        """Read the image id from the bundle's meta.json."""
-        with open(os.path.join(bundle, "meta.json")) as f:
-            return json.load(f)["image"]
 
     def _write_config_json(self, bundle: str, image_cfg: dict, args: dict):
         """Merge the image config with run flags to produce OCI config.json."""
