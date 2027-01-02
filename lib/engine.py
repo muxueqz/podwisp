@@ -180,11 +180,29 @@ def restart_container(rt, name, stop_timeout=15):
     return canon
 
 
-def wait_container(rt, name):
+def wait_container(rt, name, condition=None):
+    """Wait for a container condition (podman semantics).
+
+    --condition=running (used by podman-compose before starting dependents)
+    returns as soon as the container is running; the default / stopped waits
+    until it has exited.  Unsupported health conditions degrade to the
+    running/stopped state since podwisp has no healthcheck polling.
+    """
     from lib.util import wait_until
     canon = _canon_name(rt, name)
-    wait_until(lambda: rt.status(canon) != "running", timeout=86400,
-               interval=0.5)
+    cond = (condition or "stopped").lower()
+    if cond in ("running", "started", "healthy"):
+        wait_until(lambda: rt.status(canon) == "running", timeout=86400,
+                   interval=0.1)
+    elif cond in ("unhealthy", "exited"):
+        wait_until(lambda: rt.status(canon) in ("stopped", "exited"),
+                   timeout=86400, interval=0.1)
+    elif cond == "created":
+        wait_until(lambda: rt.status(canon) == "created", timeout=86400,
+                   interval=0.1)
+    else:
+        wait_until(lambda: rt.status(canon) in ("stopped", "exited"),
+                   timeout=86400, interval=0.1)
     return canon
 
 

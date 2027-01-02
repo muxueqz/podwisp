@@ -123,7 +123,7 @@ class LifecycleMixin:
             if meta.get("net_driver") == "pasta":
                 # the keeper's overlay is already mounted; join its netns
                 script_lines.append(shlex_join(
-                    ["pasta", "--netns", keeper["netns"], "--no-pidns",
+                    ["pasta", "--netns", keeper["netns"],
                      "--config-net", *net.parse_ports(meta.get("ports", []))]))
             elif meta.get("net_driver") == "shared":
                 # Shared netns: the overlay is mounted in the nsd context;

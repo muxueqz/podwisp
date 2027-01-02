@@ -69,11 +69,16 @@ def _setup_netavark(rt, name: str, image_id: str, net_cfg: dict,
         out = os.path.join(state, "netavark-out.json")
 
         def _nv_done():
-            # True also when the keeper died (wait_until then returns and
-            # the exists-check below raises)
+            # Valid JSON output means netavark finished (the redirect creates
+            # the file before it is written); also return when the keeper died
             if keeper["pid"] and not os.path.exists(f"/proc/{keeper['pid']}"):
                 return True
-            return os.path.exists(out)
+            try:
+                with open(out) as f:
+                    json.load(f)
+                return True
+            except (OSError, ValueError):
+                return False
 
         wait_until(_nv_done, 5, 0.1)
         if not os.path.exists(out):
@@ -86,7 +91,10 @@ def _setup_netavark(rt, name: str, image_id: str, net_cfg: dict,
         # aardvark: netavark setup already wrote the DNS config and started
         # aardvark (-a); resolv.conf points at its dns_server_ips
         with open(out) as f:
-            dns_ips = (json.load(f).get("dns_server_ips") or [])
+            result = json.load(f)
+        if result.get("error"):
+            raise RuntimeError_(f"netavark setup failed: {result['error']}")
+        dns_ips = result.get("dns_server_ips") or []
         if not dns_ips:
             raise RuntimeError_("netavark output has no dns_server_ips")
         _write_resolv(bundle, (f"nameserver {ip}\n" for ip in dns_ips))

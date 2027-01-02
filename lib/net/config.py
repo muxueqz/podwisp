@@ -25,7 +25,7 @@ def save_networks(run_root: str, nets: dict):
 
 
 def create_network(run_root: str, name: str, subnet: str = None,
-                   driver: str = "bridge") -> dict:
+                   driver: str = "bridge", labels: dict = None) -> dict:
     """Register a user-defined network. Subnet auto-allocates 10.<n>.0.0/24."""
     nets = load_networks(run_root)
     if name in nets:
@@ -39,7 +39,9 @@ def create_network(run_root: str, name: str, subnet: str = None,
         if not subnet:
             raise NetworkError("no free subnet in 10.x.0.0/24 range")
     cfg = {"name": name, "driver": driver, "subnet": subnet,
-           "gateway": subnet.rsplit(".", 2)[0] + ".1"}
+           "gateway": subnet.rsplit(".", 1)[0] + ".1"}
+    if labels:
+        cfg["labels"] = dict(labels)
     nets[name] = cfg
     save_networks(run_root, nets)
     return cfg

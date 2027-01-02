@@ -52,10 +52,13 @@ class ContainerRuntime(LifecycleMixin, ExecMixin):
         try:
             with open(path) as f:
                 st = json.load(f)
-            status = (st.get("status") or "unknown").lower()
+            status = (st.get("status") or "").lower()
             pid = int(st.get("pid") or 0)
         except (OSError, ValueError, AttributeError):
             return None
+        # Newer crun status files omit "status": derive it from the init pid
+        if not status:
+            status = "running" if pid else "stopped"
         if status == "running" and pid:
             try:
                 with open(f"/proc/{pid}/stat") as f:
@@ -160,10 +163,13 @@ class ContainerRuntime(LifecycleMixin, ExecMixin):
         for nname in targets:
             if nname not in nets:
                 continue
-            entries = [(cname, [cname] + list(meta.get("aliases") or []))
-                       for cname, meta in ctrs.items()
+            members = [(cname, meta) for cname, meta in ctrs.items()
                        if meta.get("network") == nname and cname in running]
-            net.refresh_aardvark(self.run_root, nname, entries)
+            entries = [(cname, [cname] + list(meta.get("aliases") or []))
+                       for cname, meta in members]
+            ports = [p for _cname, meta in members
+                     for p in (meta.get("ports") or [])]
+            net.refresh_aardvark(self.run_root, nname, entries, ports=ports)
 
 
     def refresh_dns_all(self, netname=None, networks="all"):

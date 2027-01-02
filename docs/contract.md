@@ -24,15 +24,15 @@ Source: analysis of containers/podman-compose v1.6.0 (5913 lines).
 | `stop <names...>` | stop containers; `-t/--time N` waits N s then escalates to KILL; missing container → podman-style `Error: no container with name or ID "X" found: no such container`, exit 125 (remaining names still processed) |
 | `rm <names...>` | remove containers; missing container (even with `-f`) → same 125 error as `stop` |
 | `kill <names...>` | send a signal (`TERM`/`SIGTERM`/`15` forms; unknown signal → usage error 125); missing container → same 125 error as `stop` |
-| `wait <args>` | `wait --condition=stopped <name>` blocks until stopped; missing container → same 125 error as `stop` (likewise `start`/`restart`/`rename`) |
+| `wait <args>` | `wait --condition=running <name>` returns once the container is running; `--condition=stopped` (default) blocks until stopped; missing container → same 125 error as `stop` (likewise `start`/`restart`/`rename`) |
 | `ps` | podman-shaped table: CONTAINER ID = 12/64-hex sha256(name) — the ids resolve as container refs (unique hex prefix ≥ 12 chars) across all container commands (inspect/exec/start/stop/kill/rm/logs/cp/port/top/rename/set_network); STATUS `Up <dur>` / `Exited <dur>` (the exit code is not tracked); `-a/--all`, `-q` (full ids), `--format json|{{.ID}}|{{.Names}}|…` (per-row evaluation), `--filter label=k=v` |
 | `inspect` | podman-shaped JSON: containers (Id/Created/Path/Args/State{Status,Running,Paused,Restarting,OOMKilled,Dead,Pid,ExitCode,StartedAt,FinishedAt}/Image/ImageName/ImageID/Name/Platform/HostConfig{NetworkMode,Binds,PortBindings}/Mounts/NetworkSettings{Ports,Networks}/Config{Env,Cmd,Image,WorkingDir,Labels}; Pid live from the crun state) and images (Id/RepoTags/Created/Architecture/Os/Config/Rootfs). `--format/-f` evaluates a small `{{.Field.Sub}}` template subset (`{{.State.Status}}`, `{{.Id}}`, `{{.State.Pid}}`…; unknown templates fall back to the full JSON); `-a/--all`, `-s/--size`, `-l/--latest` accepted. Missing objects: podman-style `Error: no container with name or ID "X" found: no such container`, exit 125 |
 | `exec <ctr> <cmd>` | run inside the container, pass through the exit code; no command → `Error: must provide a non-empty command to start an exec session: invalid argument` (125, after the container-existence check), no args → `exec requires the name or ID of a container or the --latest or --cidfile flag` (125); `-h/--help` before the container prints podwisp help, anything after the container name (incl. `ls --help`) is passed to the container command; missing container → podman-style error + exit 125; a wiped bundle → `container state missing (<path>) … recreate with "podwisp run"` (125, no raw traceback); the overlay mount fails loudly (125); local exec inherits the terminal stdio (interactive sessions work without a pty) and forwards SIGINT/SIGTERM to the child, returning the real exit code; `-it/-i/-d` accepted; the shared-netns path relays output via a log file + done-marker |
 | `logs <ctr>` | `-f/--follow`, `--tail N`/`-n N`, `-t/--timestamps`, `--since`/`--until` (RFC3339/unix/Go-style `1h30m`), `-l/--latest`, `--names`/`--color`/`--details` (no-op); lines persisted with RFC3339 stamps to `bundles/<ctr>/container.log` (append across restarts) |
 | `rmi <img>` / `image rm` | untag ref files (`Untagged: <ref>`), delete `images/<id>` when last ref and unused (`Deleted: <id>`); refuses images in use (`-f` only for non-running containers — running containers' overlay lowerdir points into the image rootfs); `-a/--all` for unused images; `blobs/` kept (shared layer pool); id / tag / digest forms accepted; missing image → `Error: <ref>: image not known` (exit 1, podman-measured); `tag` of a missing image → 125 |
 | `pod exists <name>` / `pod create ...` | exit code signals existence; create is accepted |
-| `network exists <name>` / `network create ...` | same; `network inspect` of a missing network prints `[]` then `Error: network <n>: network not found` (125); `network rm` of a missing network → same style (exit 1); `network connect/disconnect` missing network → 125 |
-| `volume inspect <name>` / `volume create ...` | inspect failure means "not present": missing volume prints `[]` then `Error: no such volume "<n>"` (125); `volume rm` of a missing volume → `Error: no volume with name "<n>" found: no such volume` (exit 1) |
+| `network exists <name>` / `network create ...` | same; `--label K=V` stored; `network ls` supports `--noheading`, `--format {{.Name}}`, `--filter label=k=v`; `network inspect` of a missing network prints `[]` then `Error: network <n>: network not found` (125); `network rm` of a missing network → same style (exit 1); `network connect/disconnect` missing network → 125 |
+| `volume inspect <name>` / `volume create ...` | `--label K=V` stored; `volume ls` supports `--noheading`, `--format {{.Name}}`, `--filter label=k=v`; inspect failure means "not present": missing volume prints `[]` then `Error: no such volume "<n>"` (125); `volume rm` of a missing volume → `Error: no volume with name "<n>" found: no such volume` (exit 1) |
 | `images` | image list; SIZE is apparent size (sum of st_size, symlinks skipped), not disk-block usage — differs slightly from `du -sh` |
 | `cp` / `push` / `secret` | cp implemented (three-level resolution); push/secret low frequency, clear error in v1 |
 | `save -o <f> <img>...` | docker-archive output (manifest.json + `<confhex>.json` + `<confhex>/layer.tar`); rootfs flattened to one layer, diff_id verifiable by `podman load` |
@@ -56,13 +56,20 @@ Source: analysis of containers/podman-compose v1.6.0 (5913 lines).
   `nsenter --net=<server netns>` before crun so the container inherits the
   netns; `exec` likewise runs inside nsd after nsenter (output via a log file
   plus a done-marker carrying the exit code).
-- Liveness uses a 2.5s grace re-check (aardvark's child failure exits late and
-  leaves a zombie whose /proc ns file makes container setns fail with EPERM);
-  a pid file counts as alive only if its ns file OPENS. After an nsd restart
-  its user-ns changes → the old server netns becomes un-joinable:
-  create/start/exec probe joinability (`netns_joinable_from_nsd`) and
-  force-restart aardvark, best-effort restarting the network's other
-  containers.
+- Liveness uses a 2.5s grace re-check; current aardvark-dns versions
+  daemonize themselves, so the real daemon is found by matching its
+  `--config <dir> --port <port>` command line (the shell pid is only the
+  short-lived parent) and its pid is written to `aardvark.pid`. A pid counts
+  as alive only if its ns file OPENS. After an nsd restart its user-ns
+  changes → the old server netns becomes un-joinable: create/start/exec
+  probe joinability (`netns_joinable_from_nsd`) and force-restart aardvark,
+  best-effort restarting the network's other containers.
+- One **pasta** instance is attached inside nsd to the network's shared netns
+  (`--netns`, no `--no-pidns`) for outbound connectivity and publishes the
+  aggregate host ports of the network's running containers (`-t` mappings);
+  port changes or an aardvark netns rebuild restart pasta. Netavark setup
+  returns JSON (`{"error": ...}` or `dns_server_ips`); empty/partial output is
+  polled until valid rather than treated as success.
 - When aardvark cannot start (e.g. its child cannot run in a nested sandbox),
   container creation falls back to **host networking + /etc/hosts injection**
   (managed block `# podwisp-dns-begin/end`, refreshed on

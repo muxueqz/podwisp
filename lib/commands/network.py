@@ -21,6 +21,35 @@ def cmd_passthrough(rt: ContainerRuntime, store: Store, args):
     return 0  # other pod subcommands: accepted and ignored
 
 
+def _parse_labels(raw) -> dict:
+    """--label K=V (possibly repeated) -> {K: V}."""
+    if not raw:
+        return {}
+    items = raw if isinstance(raw, list) else [raw]
+    labels = {}
+    for item in items:
+        k, _, v = str(item).partition("=")
+        if k:
+            labels[k] = v
+    return labels
+
+
+def _label_filters(filters) -> list:
+    """Extract label=k=v filter requirements (other filter keys ignored)."""
+    req = []
+    for f in (filters or []):
+        if isinstance(f, str) and f.startswith("label="):
+            k, eq, v = f[6:].partition("=")
+            req.append((k, v if eq else None))
+    return req
+
+
+def _labels_match(labels: dict, req: list) -> bool:
+    labels = labels or {}
+    return all(k in labels and (v is None or labels[k] == v)
+               for k, v in req)
+
+
 def cmd_network(rt: ContainerRuntime, store: Store, args):
     """Real network management: create/ls/rm/inspect (user-defined networks)."""
     from lib import net
@@ -45,15 +74,20 @@ def cmd_network(rt: ContainerRuntime, store: Store, args):
                 die("network create: name required")
             name = pos[-1]
             subnet = _opt(_opts, "subnet")
-            cfg = net.create_network(rt.run_root, name, subnet)
+            cfg = net.create_network(rt.run_root, name, subnet,
+                                     labels=_parse_labels(_opt(_opts, "label")))
             print(cfg["name"])
         elif sub in ("ls", "list"):
             nets = net.load_networks(rt.run_root)
             _opts, _pos = _parse_simple_flags(
-                "network", rest[1:], value_opts=("format",),
+                "network", rest[1:], value_opts=("format", "filter"),
+                multi_opts=("filter",),
                 bool_opts=("noheading", "no-trunc", "q"))
             fmt = _opt(_opts, "format")
             noheading = bool(_opt(_opts, "noheading", "no-trunc", "q"))
+            filters = _label_filters(_opt(_opts, "filter"))
+            nets = {n: c for n, c in nets.items()
+                    if _labels_match(c.get("labels") or {}, filters)}
             if fmt == "{{.Name}}":
                 for n in nets:
                     print(n)
@@ -133,10 +167,25 @@ def cmd_volume(rt: ContainerRuntime, store: Store, args):
             unknown_value_opts=("label-file",))
         if not names:
             die("volume create: name required")
-        print(store.volume_create(names[-1]))
+        print(store.volume_create(names[-1],
+                                  labels=_parse_labels(_opt(_opts, "label"))))
     elif sub in ("ls", "list"):
-        print(f"{'DRIVER':<10}{'VOLUME NAME'}")
-        for v in store.volume_ls():
+        _opts, _pos = _parse_simple_flags(
+            "volume", rest[1:], value_opts=("format", "filter"),
+            multi_opts=("filter",),
+            bool_opts=("noheading", "no-trunc", "q"))
+        fmt = _opt(_opts, "format")
+        noheading = bool(_opt(_opts, "noheading", "no-trunc", "q"))
+        filters = _label_filters(_opt(_opts, "filter"))
+        vols = [v for v in store.volume_ls()
+                if _labels_match(store.volume_labels(v), filters)]
+        if fmt == "{{.Name}}":
+            for v in vols:
+                print(v)
+            return 0
+        if not noheading:
+            print(f"{'DRIVER':<10}{'VOLUME NAME'}")
+        for v in vols:
             print(f"{'local':<10}{v}")
     elif sub == "rm":
         _opts, _pos = _parse_simple_flags(

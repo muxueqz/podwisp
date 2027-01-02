@@ -277,22 +277,52 @@ class Store:
         return os.path.join(self.root, "volumes", name)
 
 
-    def volume_create(self, name: str) -> str:
+    def _volume_labels_path(self) -> str:
+        return os.path.join(self.root, "volume-labels.json")
+
+
+    def _volume_labels_all(self) -> dict:
+        try:
+            with open(self._volume_labels_path()) as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+
+    def volume_labels(self, name: str) -> dict:
+        return dict(self._volume_labels_all().get(name) or {})
+
+
+    def volume_create(self, name: str, labels: dict = None) -> str:
         """Create a named volume (idempotent). Returns its host path."""
         path = self.volume_path(name)
         os.makedirs(path, exist_ok=True)
+        if labels:
+            all_labels = self._volume_labels_all()
+            merged = dict(all_labels.get(name) or {})
+            merged.update(labels)
+            all_labels[name] = merged
+            from lib.util import atomic_write_json
+            atomic_write_json(self._volume_labels_path(), all_labels, indent=2)
         return path
 
 
     def volume_ls(self) -> list:
         vdir = os.path.join(self.root, "volumes")
         if os.path.isdir(vdir):
-            return sorted(os.listdir(vdir))
+            return sorted(n for n in os.listdir(vdir)
+                          if not n.startswith("."))
         return []
 
 
     def volume_rm(self, name: str):
         shutil.rmtree(self.volume_path(name))
+        all_labels = self._volume_labels_all()
+        if name in all_labels:
+            all_labels.pop(name, None)
+            from lib.util import atomic_write_json
+            atomic_write_json(self._volume_labels_path(), all_labels, indent=2)
 
     # ---------- Registry (delegates to lib.store.registry) ----------
 

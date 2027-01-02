@@ -30,6 +30,27 @@ def _subuid_range(conf_path: str, uid: int):
     return None
 
 
+def _pid_alive(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            if f.read().rsplit(") ", 1)[-1].split(" ", 1)[0] == "Z":
+                return False
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def _nsd_alive(pid: int, sh_path: str) -> bool:
+    if not _pid_alive(pid):
+        return False
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return sh_path.encode() in f.read()
+    except OSError:
+        return False
+
+
 def _nsd_state(run_root: str) -> str:
     return os.path.join(run_root, "nsd")
 
@@ -86,18 +107,18 @@ def start_nsd(run_root: str) -> dict:
     os.makedirs(state, exist_ok=True)
     pid_file = os.path.join(state, "pid")
     fifo = os.path.join(state, "cmd.fifo")
+    sh_path = os.path.join(state, "nsd.sh")
     if os.path.exists(pid_file):
         try:
             with open(pid_file) as f:
                 pid = int(f.read().strip())
-            os.kill(pid, 0)
-            return {"pid": pid, "fifo": fifo}
+            if _nsd_alive(pid, sh_path):
+                return {"pid": pid, "fifo": fifo}
         except (OSError, ValueError):
             pass
     if os.path.exists(fifo):
         os.unlink(fifo)
     os.mkfifo(fifo)
-    sh_path = os.path.join(state, "nsd.sh")
     ready_file = os.path.join(state, "ready")
     _nsd_script(sh_path, fifo, ready_file)
     try:
@@ -130,16 +151,22 @@ def run_in_nsd(run_root: str, script_path: str, log_path: str):
         os.close(fd)
 
 
-def _keeper_script(mount_cmd: str, state: str, netavark_cmd) -> str:
+def _keeper_script(mount_cmd: str, state: str, netavark_cmd,
+                   merged: str = None) -> str:
+    head = f"echo $$ > {shq(os.path.join(state, 'keeper.pid'))}\n"
+    unmerge = f"umount {shq(merged)} 2>/dev/null" if merged else ":"
     if netavark_cmd:
-        return (f"{mount_cmd} || exit 1\n"
+        return (head + f"{mount_cmd} || exit 1\n"
                 f"unshare --net -- sleep infinity &\n"
                 f"CPID=$!\n"
+                f"trap 'kill $CPID 2>/dev/null; {unmerge}; exit 0' TERM INT\n"
                 f"echo $CPID > {shq(os.path.join(state, 'netns.pid'))}\n"
                 f"{netavark_cmd}\n"
                 f"wait $CPID 2>/dev/null\n"
                 f"exec sleep infinity\n")
-    return f"{mount_cmd}\nexec sleep infinity\n"
+    return (head + f"trap '{unmerge}; exit 0' TERM INT\n"
+            + f"{mount_cmd} || exit 1\n"
+            + "while :; do sleep infinity & wait $!; done\n")
 
 
 def _wait_keeper_netns(pid_file: str, default: str) -> str:
@@ -171,7 +198,8 @@ def start_keeper(run_root: str, name: str, ovl_opts: dict,
     os.makedirs(state, exist_ok=True)
     nsd = start_nsd(run_root)
     # stale pid/result files from a previous container of the same name
-    for stale in ("netns.pid", "netavark-out.json", "netavark.log"):
+    for stale in ("keeper.pid", "netns.pid", "netavark-out.json",
+                  "netavark.log"):
         try:
             os.unlink(os.path.join(state, stale))
         except OSError:
@@ -180,14 +208,29 @@ def start_keeper(run_root: str, name: str, ovl_opts: dict,
                  f"{shq(overlay_opts(ovl_opts['lower'], ovl_opts['upper'], ovl_opts['work']))} {shq(ovl_opts['merged'])}")
     script_path = os.path.join(state, "keeper.sh")
     with open(script_path, "w") as f:
-        f.write(_keeper_script(mount_cmd, state, netavark_cmd))
+        f.write(_keeper_script(mount_cmd, state, netavark_cmd,
+                               ovl_opts["merged"]))
     run_in_nsd(run_root, script_path, os.path.join(state, "keeper.out"))
+    keeper_pid = nsd["pid"]
+    keeper_pid_file = os.path.join(state, "keeper.pid")
+
+    def _keeper_started():
+        nonlocal keeper_pid
+        try:
+            with open(keeper_pid_file) as f:
+                keeper_pid = int(f.read().strip())
+            return True
+        except (OSError, ValueError):
+            return False
+
+    wait_until(_keeper_started, 0.5, 0.02)
     netns = f"/proc/{nsd['pid']}/ns/net"
     if netavark_cmd:
         # netns comes from the child created inside nsd; poll for it
         netns = _wait_keeper_netns(os.path.join(state, "netns.pid"), netns)
     return {
-        "pid": nsd["pid"],
+        "pid": keeper_pid,
+        "nsd_pid": nsd["pid"],
         "netns": netns,
         "userns": f"/proc/{nsd['pid']}/ns/user",
         "mntns": f"/proc/{nsd['pid']}/ns/mnt",
@@ -268,11 +311,16 @@ def pasta_attach(netns: str, userns: str, ports: list, log_path: str = None):
 
 
 def stop_keeper(pid: int):
-    """Kill the keeper: deleting the netns makes pasta exit as well."""
+    """Stop the keeper: terminating it makes pasta exit as well."""
     try:
-        os.kill(pid, signal.SIGKILL)
+        os.kill(pid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError):
-        pass
+        return
+    if not wait_until(lambda: not _pid_alive(pid), 0.5, 0.05):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
 def start_netns_holder(run_root: str, name: str) -> dict:

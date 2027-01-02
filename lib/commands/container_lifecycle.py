@@ -182,7 +182,9 @@ def cmd_stop(rt: ContainerRuntime, store: Store, args):
 def cmd_wait(rt: ContainerRuntime, store: Store, args):
     _opts, names = _parse_simple_flags(
         "wait", args.rest or [], value_opts=("c", "condition"))
-    return _for_each_name(names, lambda n: print(engine.wait_container(rt, n)))
+    condition = _opt(_opts, "c", "condition")
+    return _for_each_name(
+        names, lambda n: print(engine.wait_container(rt, n, condition)))
 
 
 def cmd_start(rt: ContainerRuntime, store: Store, args):

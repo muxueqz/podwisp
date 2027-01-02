@@ -1074,6 +1074,17 @@ class TestFileStateInfo(unittest.TestCase):
             self.assertEqual(rt.status("web"), "running")
             m.assert_called()
 
+    def test_status_file_without_status_uses_live_pid(self):
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        rt = _fake_runtime(tmp)
+        rt.runtime = "/nonexistent-crun-binary-xyz"
+        self._write_status(rt, "web", {"pid": os.getpid()})
+        self.assertEqual(rt.status("web"), "running")
+        dead = 999998
+        if not os.path.exists(f"/proc/{dead}"):
+            self._write_status(rt, "web", {"pid": dead})
+            self.assertEqual(rt.status("web"), "stopped")
+
 
 class TestDirSizeAndFilteredTail(unittest.TestCase):
     def test_dir_size_skips_symlinks_single_count(self):
@@ -1258,6 +1269,35 @@ class TestNetworkLsRegression(unittest.TestCase):
         r = cli("network", "ls", "--format", "{{.Name}}")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("nettest1", r.stdout)
+
+    def test_network_and_volume_label_filters(self):
+        import subprocess
+        import sys
+        env = dict(os.environ)
+        env["HOME"] = _test_tmp()
+        env["XDG_RUNTIME_DIR"] = _test_tmp()
+        def cli(*a):
+            return subprocess.run([sys.executable, "podwisp.py", *a],
+                                  capture_output=True, text=True, env=env, timeout=60)
+        project = f"pwlabel-{os.getpid()}"
+        r = cli("network", "create", "--label",
+                f"io.podman.compose.project={project}", "labelnet")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = cli("network", "ls", "--noheading", "--filter",
+                f"label=io.podman.compose.project={project}",
+                "--format", "{{.Name}}")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["labelnet"])
+        r = cli("volume", "create", "--label",
+                f"io.podman.compose.project={project}", "labelvol")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = cli("volume", "ls", "--noheading", "--filter",
+                f"label=io.podman.compose.project={project}",
+                "--format", "{{.Name}}")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["labelvol"])
+        cli("volume", "rm", "labelvol")
+        cli("network", "rm", "labelnet")
 
 
 class TestBuildRunIntegration(unittest.TestCase):
@@ -1692,6 +1732,7 @@ class TestParseRunArgsTable(unittest.TestCase):
         r = cli("network", "inspect", "mynet")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("10.22.0.0/24", r.stdout)
+        self.assertIn("10.22.0.1", r.stdout)
         r = cli("volume", "create", "--label", "a=b", "--driver", "local",
                 "myvol")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -2036,6 +2077,63 @@ class TestSplitRegressionPaths(unittest.TestCase):
             with contextlib.redirect_stderr(err):
                 netops.setup_create_network(rt, "web", "sha256:x", bundle, args)
             self.assertEqual(args["network"], "host")
+
+
+class TestWaitCondition(unittest.TestCase):
+    def test_wait_running_returns_when_running(self):
+        from lib import engine
+        rt = types.SimpleNamespace(
+            require=lambda n: (n, {}), status=lambda n: "running")
+        seen = {}
+
+        def fake_wait(pred, timeout, interval):
+            seen["pred"] = pred
+            return pred()
+
+        with mock.patch("lib.util.wait_until", side_effect=fake_wait):
+            self.assertEqual(engine.wait_container(rt, "web", "running"),
+                             "web")
+        self.assertTrue(seen["pred"]())
+
+    def test_cmd_wait_forwards_condition(self):
+        import argparse as _ap
+        import contextlib
+        import io
+        from lib import engine as eng
+        with mock.patch.object(eng, "wait_container",
+                               return_value="web") as wait:
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = podwisp.cmd_wait(
+                    object(), None,
+                    _ap.Namespace(command="wait",
+                                  rest=["--condition=running", "web"]))
+        self.assertEqual(rc, 0)
+        wait.assert_called_once_with(mock.ANY, "web", "running")
+
+
+class TestAardvarkPastaSharedNetns(unittest.TestCase):
+    def test_ensure_pasta_script_ports_and_no_pidns(self):
+        from lib.net import aardvark as av
+        tmp = tempfile.mkdtemp(dir=_test_tmp())
+        state = os.path.join(tmp, "netns", "net-demo")
+        os.makedirs(state)
+        captured = {}
+
+        def fake_run(run_root, script_path, log_path):
+            with open(script_path) as f:
+                captured["script"] = f.read()
+            with open(os.path.join(state, "pasta.pid"), "w") as f:
+                f.write(str(os.getpid()))
+
+        with mock.patch.object(av, "run_in_nsd", side_effect=fake_run), \
+             mock.patch.object(av, "_pid_alive", return_value=True):
+            av._ensure_pasta(tmp, "demo", state, 12345,
+                             ["18000:8000", "15173:5173"])
+        script = captured["script"]
+        self.assertIn(f"--netns /proc/12345/ns/net", script)
+        self.assertNotIn("--no-pidns", script)
+        self.assertIn("-t 18000:8000", script)
+        self.assertIn("-t 15173:5173", script)
 
 
 class TestNoUnusedImports(unittest.TestCase):
